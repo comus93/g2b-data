@@ -1,0 +1,48 @@
+name: G2B API smoke test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install pinned upstream collector
+        run: |
+          git init collector
+          git -C collector remote add origin https://github.com/solid-hwan/nara-data-collector.git
+          git -C collector fetch --depth=1 origin f669520323672de7303afdb877614f083434f2ce
+          git -C collector checkout --detach FETCH_HEAD
+          cd collector
+          python3 setup-lab.py
+      - name: Test yesterday's Korea-time API responses (one row per request)
+        working-directory: collector
+        env:
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import json, os, sys
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          from nara_data_mcp import Client, Procurement
+          key = os.getenv("DATA_GO_KR_API_KEY")
+          if not key:
+              sys.exit("Configure repository secret DATA_GO_KR_API_KEY first.")
+          day = (datetime.now(ZoneInfo("Asia/Seoul")).date() - timedelta(days=1)).isoformat()
+          api = Procurement(Client(key=key))
+          tests = [
+              ("awards", "getScsbidListSttusThng", "goods"),
+              ("contracts", "getCntrctInfoListThng", "goods"),
+              ("standard", "getDataSetOpnStdCntrctInfo", "goods"),
+              ("bids", "getBidPblancListInfoThng02", "goods"),
+          ]
+          failed = False
+          for service, operation, business in tests:
+              r = api.search(service, business=business, operation=operation, start=day, end=day, page_size=1)
+              # Do not print credentials, URLs, or raw procurement records.
+              result = {k: r.get(k) for k in ("ok", "reason", "source_total_count", "read_count", "partial")}
+              print(json.dumps({"date":day,"service":service,"operation":operation,**result}))
+              failed |= not r.get("ok", False)
+          sys.exit(int(failed))
+          PY
