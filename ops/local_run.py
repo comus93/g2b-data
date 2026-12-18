@@ -15,7 +15,7 @@ from threading import Thread
 from time import perf_counter,sleep
 from .local_common import (DAY,DAY_SEAL,DB,END,KST,MAX_TIME,MIN_GUARD,PILOT_SEAL,SEAL,SERVICES,START,DAYS,
     Stop,atomic_json,deny,disk_guard,json_file,lcheck,lowered_priority,quota_vector,released_paths,
-    safe_status,sha256,supervised_root,utcstamp,writer)
+    safe_status,supervised_root,utcstamp,writer)
 
 GIB=1024**3
 SUMMARY={"days_total","days_complete","windows_total","windows_complete","windows_pending","windows_invalid",
@@ -237,13 +237,14 @@ def run(root,state,lock,p,limits,pr):
     if run_budget<=0:deny("all approved service headroom already used")
     retries=min(p["transport_retries"],run_budget)
     used_dir=lcheck(state/"used","dir")
+    stop_file=used_dir/(p["request"]+".stop")
+    if stop_file.exists() or stop_file.is_symlink():deny("current backpressure marker already used")
+    ready=disk_guard(root,p["min_free_bytes"],p["max_workspace_bytes"])
     atomic_json(used_dir/(p["request"]+".json"),{"utc":utcstamp(),"kst_day":day,"mode":p["mode"],"release_sha":released,
                 "run_budget":run_budget,"prior_external_attempts":p["prior_external_attempts"]})
     print(json.dumps({"phase":"before_local_provider","initial_nice":lowered_priority(),"bounded_new_calls":run_budget,
           "durable_admissions_before_prior_update":old,"external_admissions_already_counted":old_prior,
-          "requested_external_admissions":external},sort_keys=True),flush=True)
-    stop_file=used_dir/(p["request"]+".stop")
-    if stop_file.exists() or stop_file.is_symlink():deny("current backpressure marker already used")
+          "requested_external_admissions":external,**ready},sort_keys=True),flush=True)
     scope=[p["mode"],"--root",str(root),*date_args,"--budget","20","--run-budget",str(run_budget),
            "--transport-retries",str(retries),"--max-seconds",str(p["max_seconds"]),
            "--min-free-bytes",str(p["min_free_bytes"]),"--max-workspace-bytes",str(p["max_workspace_bytes"]),
