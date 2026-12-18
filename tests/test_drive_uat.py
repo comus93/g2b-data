@@ -87,6 +87,12 @@ class UatTests(unittest.TestCase):
                       {"GITHUB_RUN_ATTEMPT":"2"}):
             with self.assertRaises(Problem):self.go(extra)
         self.assertEqual((self.live.created,self.canary.created),(0,0))
+    def test_wrong_private_folder_digest_denied_before_refresh(self):
+        env=dict(G2B_DRIVE_FOLDER_ID="different-private-folder",G2B_DRIVE_FILE_ID="prod",G2B_DRIVE_CANARY_ID="test")
+        with patch.dict(os.environ,env,clear=True), patch("ops.drive.build_opener",side_effect=AssertionError("unexpected OAuth")):
+            with self.assertRaisesRegex(Problem,"not the exact owner-authorized"):
+                Drive.configured_pair(expected_parent_sha256="0"*64)
+
     def test_resumable_create_encodes_exact_reserved_id_and_parent(self):
         calls=[]
         def request(method,url,**kw):
