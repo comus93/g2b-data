@@ -126,7 +126,7 @@ def compress(path,files,manifest,guard):
     if len(body)>MAX_MANIFEST:deny("private archive manifest exceeds safe size")
     with path.open("xb") as fd:
         with gzip.GzipFile(fileobj=fd,mode="wb",compresslevel=1,mtime=0,filename="") as gzipfile:
-            with tarfile.open(fileobj=Writer(gzipfile,guard),mode="w|") as out:
+            with tarfile.open(fileobj=Writer(gzipfile,guard),mode="w|",format=tarfile.USTAR_FORMAT) as out:
                 out.addfile(tar_info(MANIFEST,len(body)),io.BytesIO(body))
                 for (name,p,n),entry in zip(files,manifest["files"],strict=True):
                     with Reader(p,guard) as src:
@@ -154,42 +154,61 @@ def manifest_entries(m):
         deny("archive is missing required SQLite or exact raw partitions")
     return entries
 
+def read_header(stream,guard):
+    guard.check()
+    buf=stream.read(512)
+    if len(buf)!=512:deny("archive tar header truncated")
+    if not any(buf):
+        if stream.read(512)!=b"\x00"*512:deny("archive end-of-tar boundary invalid")
+        tail=stream.read(10241)
+        if len(tail)>10240 or any(tail):deny("archive has unexpected content after the exact payload")
+        return None
+    try: h=tarfile.TarInfo.frombuf(buf,"utf-8","strict")
+    except (tarfile.HeaderError,ValueError,UnicodeError):deny("invalid simple tar member metadata")
+    # No extension headers, PAX/GNU metadata, links, special files or unbounded
+    # metadata decoding before the declared size is checked.
+    if h.type not in (tarfile.REGTYPE,tarfile.AREGTYPE):deny("archive uses a non-regular or extended header")
+    return h
+
+def read_padding(stream,size):
+    n=(-size)%512
+    if n and stream.read(n)!=b"\x00"*n:deny("archive block padding is not canonical")
+
 def extract_checked(archive,target,guard):
-    # No extractall, link following, owner/mode application or overlapping output.
     lcheck(archive,"file"); lcheck(target,"dir")
     if any(target.iterdir()):deny("restore must begin in an empty sterile directory")
     seen=set();total=0
-    with tarfile.open(archive,mode="r|gz") as t:
-        first=t.next()
-        if first is None or first.name!=MANIFEST or not first.isfile() or not 1<=first.size<=MAX_MANIFEST:
+    with gzip.open(archive,"rb") as stream:
+        first=read_header(stream,guard)
+        if first is None or first.name!=MANIFEST or not 1<=first.size<=MAX_MANIFEST:
             deny("archive does not start with its bounded local integrity manifest")
-        m=json.loads(t.extractfile(first).read(first.size),object_pairs_hook=no_duplicates)
+        raw=stream.read(first.size)
+        if len(raw)!=first.size:deny("archive integrity manifest truncated")
+        read_padding(stream,first.size)
+        m=json.loads(raw,object_pairs_hook=no_duplicates)
         entries=manifest_entries(m)
         guard.check(sum(n["size"] for n in entries.values()),force=True)
-        for member in t:
-            # TarFile iteration can yield the already examined first member once.
-            if member is first:continue
+        while member:=read_header(stream,guard):
             name=exact_member(member.name);ident=name.casefold()
             item=entries.get(ident)
-            if (not member.isfile() or not item or ident in seen or item["name"]!=name
-                    or item["size"]!=member.size or member.sparse is not None):
+            if not item or ident in seen or item["name"]!=name or item["size"]!=member.size:
                 deny("archive member failed exact manifest type/size/path check")
             seen.add(ident)
             dst=target/name
             dst.parent.mkdir(parents=True,exist_ok=True)
             lcheck(dst.parent,"dir")
-            actual=0;h=hashlib.sha256();left=member.size
-            src=t.extractfile(member)
+            h=hashlib.sha256();left=member.size
             with dst.open("xb") as out:
                 while left:
                     guard.check()
-                    data=src.read(min(BUF,left))
+                    data=stream.read(min(BUF,left))
                     if not data:deny("archive ended before the declared raw or SQLite bytes")
-                    out.write(data);h.update(data);left-=len(data);actual+=len(data)
+                    out.write(data);h.update(data);left-=len(data)
                 out.flush();os.fsync(out.fileno())
-            if actual!=member.size or h.hexdigest()!=item["sha256"]:
+            read_padding(stream,member.size)
+            if h.hexdigest()!=item["sha256"]:
                 deny("archive restore does not match its private checksum manifest")
-            total+=actual
+            total+=member.size
     if seen!=set(entries):deny("archive is missing one or more declared exact payload files")
     guard.check(force=True)
     return m,total
