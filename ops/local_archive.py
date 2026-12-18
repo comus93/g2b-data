@@ -227,8 +227,8 @@ def check_db(root,project,upstream,guard,lock):
 
 def authorize_seal(root,expected):
     path=lcheck(root/"state"/SEAL,"file")
-    if sha256(path)!=expected:deny("archive requires independently approved full-range local seal digest")
-    s=json_file(path)
+    if not re.fullmatch("[a-f0-9]{64}",expected):deny("independently approved full-range digest required")
+    s=json_file(path,expected_sha=expected)
     if s.get("start")!=START or s.get("end")!=END or not completion(s.get("proof",{}),DAYS):
         deny("archive forbidden until the exact 61×26 source windows and conditional process complete")
     return s
