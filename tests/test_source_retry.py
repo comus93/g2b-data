@@ -42,9 +42,12 @@ class RetryTests(unittest.TestCase):
         with patch.dict(os.environ,{"GH_ACTIONS_READ_TOKEN":"fake","GITHUB_RUN_ID":"5678","GITHUB_SHA":"a"*40},clear=True),redirect_stdout(StringIO()):
             def run(items):history(datetime(2026,12,18,13,tzinfo=KST),opener=Fake(dict(total_count=len(items),workflow_runs=items)))
             run([prior,current,old])
+            run([prior|{"path":OLD+"@main","name":"G2B private collector operations"},
+                 current|{"path":RETRY+"@refs/heads/main"},old])
             for bad in ([prior|{"head_sha":"b"*40},current],
                         [prior,current,old|{"updated_at":today}],
                         [prior,current,old|{"status":"queued"}],
+                        [prior,current,old|{"path":OLD+"@unexpected"}],
                         [prior,current|{"run_attempt":2}]):
                 with self.assertRaises(Problem):run(bad)
     def test_first_upstream_failure_stops_smoke_and_day_without_retries(self):
