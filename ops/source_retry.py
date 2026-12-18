@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from time import perf_counter
+from time import perf_counter,sleep
 from urllib.parse import urlencode
 from urllib.request import Request,build_opener
 from .drive import NoRedirect,Problem
@@ -134,6 +134,8 @@ def retry():
         live=print_probe(smoke,d)
         if r!=0 or not live or not verified_process(smoke):
             stop("five-service verification (including actual nonempty matching process response) did not pass; no day-check")
+        # A new process has a new upstream pacer. Preserve spacing across this boundary.
+        sleep(1)
         whole=Path(temp)/"day.db"
         r=invoke(whole,"day",240,420)
         good=whole.is_file() and print_day(whole,d)
