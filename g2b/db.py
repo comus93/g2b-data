@@ -98,6 +98,10 @@ CREATE TABLE IF NOT EXISTS call_shards(
 CREATE TABLE IF NOT EXISTS smoke_results(
  run INTEGER NOT NULL REFERENCES collection_runs, service TEXT NOT NULL, op TEXT NOT NULL,
  total INTEGER, page_rows INTEGER, outcome TEXT NOT NULL, PRIMARY KEY(run,service));
+CREATE TABLE IF NOT EXISTS smoke_diagnostics(
+ run INTEGER NOT NULL,service TEXT NOT NULL,stage TEXT NOT NULL,admitted_attempts INTEGER NOT NULL,
+ wire_attempts INTEGER,elapsed_ms INTEGER NOT NULL,wire_ms INTEGER,
+ PRIMARY KEY(run,service),FOREIGN KEY(run,service) REFERENCES smoke_results(run,service) ON DELETE CASCADE);
 CREATE VIEW IF NOT EXISTS reconciliation AS
  SELECT s.stream_kind,s.business,s.src,s.event_date,
  CASE WHEN s.stream_kind='std_contract' THEN EXISTS(SELECT 1 FROM contracts x WHERE s.unified_no<>'' AND x.unified_no=s.unified_no)
@@ -117,16 +121,16 @@ def connect(path):
     c.execute("PRAGMA foreign_keys=ON")
     c.execute("PRAGMA busy_timeout=5000")
     v=c.execute("PRAGMA user_version").fetchone()[0]
-    if v not in (0, 1, 2, 3):
+    if v not in (0, 1, 2, 3, 4):
         raise SourceError("unknown_schema_version")
     if c.execute("PRAGMA user_version").fetchone()[0] == 0:
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
             raise SourceError("not_g2b_database")
-        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=3; COMMIT;")
-    elif v in (1,2):
+        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=4; COMMIT;")
+    elif v in (1,2,3):
         # New structures are additive. Do not invent transitions/quality metrics
         # for pages checked before the migration.
-        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=3; COMMIT;")
+        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=4; COMMIT;")
     return c
 
 def ident(stream, row):

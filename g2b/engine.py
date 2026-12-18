@@ -4,6 +4,7 @@ import re
 import sqlite3
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
+from time import monotonic_ns
 from .db import digest, observe, utc, measures, encode
 from .streams import STREAMS, BUSINESS, dates, process_stream
 from .wire import SourceError, val
@@ -227,17 +228,32 @@ def smoke(session,day):
         if s.kind=="process":
             reports[s.service]["scope"]="nonempty_identifier_match" if rows else "transport_only"
     for s in plan0+[process_stream("goods")]:
+        started=monotonic_ns(); before=session.calls
+        source=candidate_award or candidate_bid
+        missing=s.kind=="process" and not source
+        failed=False
         try:
-            source=candidate_award or candidate_bid
-            if s.kind=="process" and not source:
+            if missing:
                 raise SourceError("no_observed_bid_for_process")
             sample(s,source if s.kind=="process" else None)
         except SourceError as e:
-            reports[s.service]={"operation":s.op,"outcome":"failed","reason":e.code}
+            failed=True
+            reports[s.service]={"operation":s.op,"outcome":"not_attempted" if missing else "failed","reason":e.code}
             with session.c:
                 session.c.execute("INSERT OR REPLACE INTO smoke_results VALUES (?,?,?,NULL,NULL,?)",
                                   (session.id,s.service,s.op,e.code))
-    return int(any(x["outcome"]=="failed" for x in reports.values())),{"scope":"connectivity_sample_only","services":reports}
+        admitted=session.calls-before
+        d=getattr(session.wire,"diagnostic",{}) if admitted else {}
+        stage=d.get("stage","prerequisite" if missing else "admission" if not admitted else "unavailable")
+        if failed and stage=="complete":
+            stage="source_shape"
+        info={"stage":stage,"admitted_attempts":admitted,"wire_attempts":d.get("wire_attempts",None if admitted else 0),
+              "elapsed_ms":(monotonic_ns()-started)//1_000_000,"wire_ms":d.get("wire_ms")}
+        reports[s.service].update(info)
+        with session.c:
+            session.c.execute("INSERT OR REPLACE INTO smoke_diagnostics VALUES (?,?,?,?,?,?,?)",
+             (session.id,s.service,stage,admitted,info["wire_attempts"],info["elapsed_ms"],info["wire_ms"]))
+    return int(any(x["outcome"] not in ("reachable_empty","reachable_nonempty") for x in reports.values())),{"scope":"connectivity_sample_only","services":reports}
 
 def queue_unlinked_awards(c,day):
     with c:
