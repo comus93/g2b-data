@@ -102,6 +102,7 @@ def mark(tag,start,**nums):
 
 def main_gate(mode,now):
     if (mode not in ROLLOUT or not enabled("G2B_DAY_ACCEPTED") or os.getenv("G2B_INITIAL_ROLLOUT")!=mode
+            or os.environ.get("G2B_ROLLOUT_REQUEST_KST_DAY")!=now.date().isoformat()
             or os.getenv("GITHUB_REPOSITORY")!="comus93/g2b-data" or os.getenv("GITHUB_REF")!="refs/heads/main"
             or os.getenv("GITHUB_EVENT_NAME")!="push" or os.getenv("GITHUB_RUN_ATTEMPT")!="1"
             or not re.fullmatch(r"[a-f0-9]{40}",os.getenv("GITHUB_SHA",""))
