@@ -4,10 +4,12 @@ from io import StringIO
 import json
 import os
 import sqlite3
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 from ops.drive import Problem
-from ops.resilient_day import CAP,DAY,PRIOR,RETRIES,SECONDS,SOURCE,SPENT,WORKFLOW,full_day,history
+from ops.resilient_day import CAP,DAY,PRIOR,RETRIES,SECONDS,SOURCE,SPENT,WORKFLOW,day_bounds,full_day,history
 from test_source_retry import Fake
 
 class DayRecovery(unittest.TestCase):
@@ -55,6 +57,20 @@ class DayRecovery(unittest.TestCase):
         self.assertEqual(len(started),1)
         self.assertIn('"bids": 6',out.getvalue())
         self.assertNotIn("synthetic-in-test",out.getvalue())
+
+    def test_report_only_measured_minimum_including_unknown_streams(self):
+        with tempfile.TemporaryDirectory() as temp:
+            p=Path(temp)/"test.db"
+            with sqlite3.connect(p) as db:
+                db.execute("CREATE TABLE collection_state(stream,expected,observed,status,cycle,day)")
+                db.executemany("INSERT INTO collection_state VALUES(?,?,?,?,?,?)",[
+                    ("getBidPblancListInfoThng02:goods",484,100,"blocked","baseline",SOURCE),
+                    ("getScsbidListSttusThng:goods",373,0,"pending","baseline",SOURCE),
+                    ("getCntrctInfoListThng:goods",4246,0,"pending","baseline",SOURCE),
+                    ("getDataSetOpnStdCntrctInfo:all",9386,0,"pending","baseline",SOURCE),
+                ])
+            self.assertEqual(day_bounds(p),{"primary_streams_total":26,"known_source_totals":4,
+                "verified_streams":0,"minimum_primary_calls_for_day":168})
 
     def test_drive_config_fails_before_paging(self):
         with patch.dict(os.environ,{"G2B_DRIVE_FILE_ID":"fake"},clear=True), \
