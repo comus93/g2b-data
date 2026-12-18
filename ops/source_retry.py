@@ -62,8 +62,11 @@ def history(now,opener=None):
             stop("retry repository history cannot prove a unique attempt")
         prior=None; current=None
         for r in rows:
-            path=r["path"]
+            path,sep,ref=r["path"].partition("@")
             if path not in GUARDED:continue
+            if sep and ref not in ("main","refs/heads/main"):
+                stop("credential-capable workflow history has an unexpected ref")
+            r=r|{"path":path}
             if r["id"]==PREVIOUS:prior=r;continue
             if r["id"]==run:current=r;continue
             # Any same-day or overlapping read-capable job is counted, even if it failed/skipped.
@@ -71,7 +74,7 @@ def history(now,opener=None):
                     for k in ("created_at","updated_at","run_started_at")):
                 stop("another current-day or overlapping credential-capable run is visible")
         if not (prior and prior["path"]==OLD and prior["event"]=="push" and prior["head_branch"]=="main"
-                and prior["head_sha"]==PREVIOUS_HEAD and prior["name"]=="G2B ops smoke-day"
+                and prior["head_sha"]==PREVIOUS_HEAD
                 and prior["display_title"]=="G2B ops smoke-day" and prior["status"]=="completed"
                 and prior["conclusion"]=="failure" and prior["run_attempt"]==1
                 and datetime.fromisoformat(prior["run_started_at"]).astimezone(KST).date()==DAY):
@@ -104,8 +107,9 @@ def invoke(path,mode,cap,timeout):
     if len(p.stdout)<=65536:
         try:
             body=json.loads(p.stdout)
-            from .evidence import OPS
-            safe={k:safe_reason(v) for k,v in body.get("service_errors",{}).items() if k.split(":",1)[0] in OPS}
+            from g2b.streams import BUSINESS,STREAMS,process_stream
+            ids=set(STREAMS)|{process_stream(b).id for b in BUSINESS}
+            safe={k:safe_reason(v) for k,v in body.get("service_errors",{}).items() if k in ids}
             if safe: print("blocked_streams="+json.dumps(safe,sort_keys=True),flush=True)
         except (ValueError,AttributeError,TypeError):
             pass
