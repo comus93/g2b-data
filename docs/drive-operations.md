@@ -5,7 +5,7 @@
 ## 순서
 
 1. 비밀키가 없는 **G2B synthetic continuous verification**에서 고정된 upstream과 합성 데이터로 테스트한다. 독립 검증자가 승인한 구현 커밋을 `.github/g2b-policy.json`의 `reviewed_implementation`에 명시한다. 이후 코드·의존성·워크플로는 이 커밋과 같아야 한다. Markdown 및 두 운영 설정 파일만 바뀐 경우 인증을 다시 할 필요가 없다. main을 단일 신뢰 브랜치로 보호하고 검토 없이 앱 코드를 병합하지 않는다.
-2. 실제 키로 읽기 전용 API 검증: 정책에 `preflight_enabled: true`, 기관별 실제 사용가능량 **이하**의 `daily_limits` (bids/awards/contracts/standard/process), `run_budget`, `preflight_budget`를 설정한다. 예시 첫 전체 한도는 smoke 5 + day **최대 115 요청**이다. 포털 공시 개발 한도는 각각 1,000/1,000/1,000/10,000/1,000이나 모두 *자기 키에 남은 할당량은 아니다*. 다른 앱·기존 smoke.yml의 사용량과 여유분을 제외한다. 유료·증액·신규 인증을 시도하지 않는다.
+2. 실제 키로 읽기 전용 API 검증: 정책에 `preflight_enabled: true`, 기관별 실제 사용가능량 **이하**의 `daily_limits` (bids/awards/contracts/standard/process), `run_budget`, `preflight_budget`를 설정한다. 예시 첫 전체 한도는 smoke 5 + day **최대 115 요청**이다. 포털 공시 개발 한도는 각각 1,000/1,000/1,000/10,000/1,000이나 모두 *자기 키에 남은 할당량은 아니다*. 다른 앱의 사용량과 여유분을 제외한다. 기존 smoke.yml 수동 항목은 이중 호출을 방지하기 위한 안내만 표시하며 키에 접근하지 않는다. 실제 통신은 새 단일 경로에서만 수행한다. 유료·증액·신규 인증을 시도하지 않는다.
 3. 승인된 main에서 `.github/g2b-read-request.json`에 `{"kst_day":"YYYY-MM-DD","action":"smoke-then-day","target_day":"YYYY-MM-DD"}`를 커밋하면 그날 1회에 한해 **smoke → day-check**만 실행된다. 첫 날짜는 **오늘 KST**, 선택적인 두 번째 날짜는 최근 7일 내 확정된 날짜(기본 어제)다. 날짜 예시를 그대로 쓰지 않는다. 이전 두 단계가 이미 오늘 실행됐다면 중복 호출을 거부한다. 또는 Actions → **G2B private collector operations → Run workflow → main**에서 각각 수동 실행한다. 재실행 버튼은 사용하지 않는다.
    - smoke: 5개 서비스 실제 응답·수집된 공고번호를 이용한 조건부 과정조회. 정상 빈 배열은 빈 배열로 표시하고, 실제 식별자가 없거나 호출이 실패한 과정조회는 성공이 아니다.
    - day-check: DB/소스 레코드는 private 임시 SQLite(러너 종료 시 폐기). 공개 로그에는 고정된 작업별 원천 건수/읽은 건수/페이지·식별자·주요 필드 확보 건수/대사 요약만 남긴다. 표준데이터의 개찰 참가자는 최종 낙찰자가 아니다. 거래 시점·공개 시점이 다른 표준/전용 API가 단순 총계에서 다를 수 있으므로 미대사 원인을 검토한다.
