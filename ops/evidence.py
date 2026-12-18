@@ -16,7 +16,9 @@ def safe_reason(value):
            "page_item_count_exceeds_reported_total","page_size_mismatch","page_number_mismatch",
            "process_identity_mismatch","process_requires_bid","unsupported_composite_shape",
            "unsupported_composite_layout","unknown_corp_layout","unknown_agency_layout",
-           "missing_corp_identity","missing_agency_identity","unknown_service","missing_api_key","no_observed_bid_for_process","malformed_api_response","service_not_allowed",
+           "missing_corp_identity","missing_agency_identity","unknown_service","missing_api_key",
+           "dns_resolution_failed","tls_validation_failed","tls_handshake_error","network_timeout",
+           "connection_refused","connection_reset","network_unreachable","no_observed_bid_for_process","malformed_api_response","service_not_allowed",
            "source_total_drift","overlapping_source_pages","missing_page","page_count_mismatch","daily_budget_exhausted",
            "run_budget_exhausted","unclassified_error","invalid_config_or_upstream_missing","malformed_response",
            "missing_primary_contract_number","missing_primary_notice_number","invalid_json","unsupported_content_type",
@@ -31,11 +33,23 @@ def call_counts(db):
     return counts
 
 def print_probe(path,day):
-    report={}; calls=None
+    report={}; calls=None; timings={}
     if Path(path).exists():
         with sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True) as c:
             calls=call_counts(c)
-            if c.execute("SELECT count(*) FROM sqlite_master WHERE name='smoke_results' AND type='table'").fetchone()[0]:
+            tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "smoke_diagnostics" in tables:
+                enum={"prerequisite","admission","request_parameters","native_https","response_decode",
+                      "response_validate","projection","source_shape","complete"}
+                for svc,stage,admitted,wire,elapsed,wire_ms in c.execute(
+                        """SELECT service,stage,admitted_attempts,wire_attempts,elapsed_ms,wire_ms
+                           FROM smoke_diagnostics ORDER BY run"""):
+                    if svc not in SERVICES: continue
+                    timings[svc]={"stage":stage if stage in enum else "unspecified",
+                                  **{k:n if type(n)==int and n>=0 else None for k,n in
+                                     (("admitted_attempts",admitted),("wire_attempts",wire),
+                                      ("elapsed_ms",elapsed),("wire_ms",wire_ms))}}
+            if "smoke_results" in tables:
                 for service,op,n,sampled,outcome in c.execute("SELECT service,op,total,page_rows,outcome FROM smoke_results"):
                     if service in SERVICES and op in OPS:
                         report[service]={"op":op,"outcome":outcome if outcome in ("reachable_nonempty","reachable_empty") else "failed",
@@ -44,12 +58,16 @@ def print_probe(path,day):
     for service in SERVICES: report.setdefault(service,{"outcome":"not_verified"})
     for service, record in report.items():
         n=calls.get(service) if calls is not None else None
-        record["attempts"]=n
+        record["attempts"]=n  # durable quota reservations, not proved HTTP transmissions
+        record.update(timings.get(service,{}))
         if n==0:
             record["outcome"]="skipped"
         if service=="process" and record["outcome"] in ("reachable_nonempty","reachable_empty"):
             record["scope"]="nonempty_identifier_match" if record["outcome"]=="reachable_nonempty" else "transport_only"
-    print("probe date="+day+" "+json.dumps({"services":report,"total_attempts":sum(calls.values()) if calls is not None else None},sort_keys=True))
+    measured=[t["wire_attempts"] for t in timings.values()]
+    total_wire=sum(measured) if len(measured)==len(SERVICES) and all(n is not None for n in measured) else None
+    print("probe date="+day+" "+json.dumps({"services":report,"total_attempts":sum(calls.values()) if calls is not None else None,
+                                           "total_wire_attempts":total_wire},sort_keys=True))
     return all(s["outcome"] in ("reachable_nonempty","reachable_empty") for s in report.values())
 
 def print_day(path,day):
