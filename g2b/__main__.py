@@ -31,6 +31,7 @@ def main(argv=None):
     p.add_argument("--date"); p.add_argument("--start"); p.add_argument("--end")
     p.add_argument("--reconcile",action="store_true")
     p.add_argument("--fail-fast",action="store_true",help="stop this smoke/day diagnostic after first source error")
+    p.add_argument("--transport-retries",type=int,default=0,help="day --fail-fast only; 0..8 extra same-page typed transport attempts")
     p.add_argument("--as-of",help="immutable ISO-8601 slot time with timezone, Asia/Seoul operating day")
     p.add_argument("--budget",type=int,default=20,help="per distinct page-range job; 1..20")
     p.add_argument("--run-budget",type=int,help="whole dispatch allowance, separately constrained by KST service limits")
@@ -41,6 +42,8 @@ def main(argv=None):
     p.add_argument("--progress",action="store_true",help="stats: inspect an incomplete date range without claiming completion")
     a=p.parse_args(argv); session=None; c=None; guard=None; ret=1; report={}; start=utc()
     try:
+        if not 0<=a.transport_retries<=8 or (a.transport_retries and (a.mode!="day" or not a.fail_fast)):
+            raise ValueError("invalid_transport_retry_policy")
         if a.fail_fast and a.mode not in ("day","smoke"): raise ValueError("invalid_fail_fast_mode")
         if a.mode in ("day","smoke","incremental") and not a.date:
             raise ValueError("date_required")
@@ -77,7 +80,7 @@ def main(argv=None):
             cap=a.run_budget if a.run_budget is not None else a.budget
             if cap>20 and not os.getenv("G2B_DAILY_LIMITS_JSON"):
                 raise ValueError("explicit_daily_limits_required")
-            session=Session(c,Wire(unquote(key)),a.mode,a.budget,cap,limits(os.getenv("G2B_DAILY_LIMITS_JSON")),guard,fail_fast=a.fail_fast)
+            session=Session(c,Wire(unquote(key)),a.mode,a.budget,cap,limits(os.getenv("G2B_DAILY_LIMITS_JSON")),guard,fail_fast=a.fail_fast,transport_retries=a.transport_retries)
             if a.mode=="smoke":
                 ret,report=smoke(session,a.date)
             elif a.mode=="process":
@@ -116,6 +119,9 @@ def main(argv=None):
             except sqlite3.Error:
                 ret,report=1,{"outcome":"checkpoint_metadata_unavailable"}
             report["attempted_calls"]=session.calls
+            if a.transport_retries:
+                report["transport_retries"]=session.transport_retries
+                report["transport_retry_reasons"]=session.transport_retry_reasons
         if c: c.close()
     print(json.dumps({"mode":a.mode,"started_utc":start,"ended_utc":utc(),**report},ensure_ascii=False,sort_keys=True))
     return ret

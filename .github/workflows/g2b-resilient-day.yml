@@ -1,0 +1,40 @@
+name: G2B one reviewed whole-day recovery
+run-name: G2B one resilient day check
+on:
+  push:
+    branches: [main]
+    paths: [.github/g2b-resilient-day-request.json]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: g2b-single-writer
+  cancel-in-progress: false
+jobs:
+  resilient-day:
+    if: github.repository == 'comus93/g2b-data' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate approved request and both previous run identities without procurement key
+        env:
+          GH_ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: python3 -m ops.resilient_day check
+      - name: Install exact reviewed upstream engine without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/upstream" -q
+          git -C "$RUNNER_TEMP/upstream" fetch -q --depth=1 https://github.com/solid-hwan/nara-data-collector.git f669520323672de7303afdb877614f083434f2ce
+          git -C "$RUNNER_TEMP/upstream" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/upstream" rev-parse HEAD)" = f669520323672de7303afdb877614f083434f2ce
+          python3 "$RUNNER_TEMP/upstream/setup-lab.py"
+      - name: Run one completed-day source validation with bounded typed same-cursor transport recovery
+        env:
+          GH_ACTIONS_READ_TOKEN: ${{ github.token }}
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
+        run: '"$RUNNER_TEMP/upstream/.venv/bin/python" -m ops.resilient_day execute'

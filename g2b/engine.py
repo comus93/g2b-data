@@ -13,6 +13,7 @@ from .guard import Pause
 KST = ZoneInfo("Asia/Seoul")
 SERVICES = ("awards","contracts","standard","bids","process")
 VOLATILE = frozenset({"source_total_drift","overlapping_source_pages","missing_page","page_count_mismatch"})
+RETRYABLE_TRANSPORT = frozenset({"connection_reset","network_timeout"})
 
 def kst_day():
     return datetime.now(KST).date().isoformat()
@@ -29,18 +30,35 @@ def limits(text):
     return v
 
 class Session:
-    def __init__(self,c,wire,mode,per_job,per_run,daily,guard=None,fail_fast=False):
+    def __init__(self,c,wire,mode,per_job,per_run,daily,guard=None,fail_fast=False,transport_retries=0):
         if not 1<=per_job<=20 or not 1<=per_run<=10000:
             raise ValueError("invalid_call_budget")
+        if type(transport_retries) is not int or not 0<=transport_retries<=8 or (
+                transport_retries and (mode!="day" or not fail_fast)):
+            raise ValueError("invalid_transport_retry_policy")
         self.c,self.wire,self.jobcap,self.cap,self.daily=c,wire,per_job,per_run,daily
         self.calls=0
         self.guard=guard
         self.fail_fast=bool(fail_fast)
+        self.retry_cap=transport_retries
+        self.transport_retries=0
+        self.transport_retry_reasons={}
         with c:
             self.id=c.execute("INSERT INTO collection_runs(mode,started_utc,status) VALUES (?,?,'running')",
                 (mode,utc())).lastrowid
 
     def request(self,s,day,page=1,size=100,identifier=None,cycle=""):
+        try:
+            return self._request_once(s,day,page,size,identifier,cycle)
+        except SourceError as err:
+            if (self.transport_retries>=self.retry_cap or err.code not in RETRYABLE_TRANSPORT
+                    or self.calls>=self.cap):
+                raise
+            # A one-request recovery subtask for this exact page, not a
+            # restarted ordinary page range. No cursor or request changed.
+            return self._request_once(s,day,page,size,identifier,cycle,retry_reason=err.code)
+
+    def _request_once(self,s,day,page,size,identifier,cycle,*,retry_reason=None):
         if self.calls>=self.cap:
             raise SourceError("run_budget_exhausted")
         if self.guard is not None: self.guard.admit(self.c)
@@ -50,14 +68,23 @@ class Session:
             if self.c.execute("UPDATE quota_usage SET attempts=attempts+1 WHERE kst_day=? AND service=? AND attempts<?",
                      (now,s.service,self.daily[s.service])).rowcount!=1:
                 raise SourceError("daily_budget_exhausted")
-            first=((page-1)//self.jobcap)*self.jobcap+1; last=first+self.jobcap-1
-            token=digest([cycle,s.id,day,identifier,first,last])
+            if retry_reason is None:
+                first=((page-1)//self.jobcap)*self.jobcap+1; last=first+self.jobcap-1
+                token=digest([cycle,s.id,day,identifier,first,last])
+                shard_cap=self.jobcap
+            else:
+                first=last=page
+                token=digest(["one_transport_recovery",cycle,s.id,day,identifier,size,page])
+                shard_cap=1
             self.c.execute("INSERT OR IGNORE INTO call_shards VALUES (?,?,?,?,?,0)",(self.id,token,s.service,first,last))
             if self.c.execute("UPDATE call_shards SET attempts=attempts+1 WHERE run=? AND token=? AND attempts<?",
-                    (self.id,token,self.jobcap)).rowcount!=1:
+                    (self.id,token,shard_cap)).rowcount!=1:
                 raise SourceError("job_budget_exhausted")
             self.c.execute("UPDATE collection_runs SET calls=calls+1 WHERE id=?",(self.id,))
         self.calls+=1                         # reserve BEFORE the request, even on HTTP failure
+        if retry_reason is not None:
+            self.transport_retries+=1
+            self.transport_retry_reasons[retry_reason]=self.transport_retry_reasons.get(retry_reason,0)+1
         return self.wire.get(s,day,page,size,identifier)
 
     def finish(self,status,reason=None):
@@ -212,7 +239,7 @@ def collect(session,mode,start,end,as_of=None,reconcile=False):
                 errors.setdefault(s.id,why)
                 hard=why!="daily_budget_exhausted" and not (historical and why in VOLATILE)
                 fatal|=hard
-                if hard and (historical or session.fail_fast):
+                if session.fail_fast or (hard and historical):
                     return 1,{"outcome":"source_blocked","reason":why,"service_errors":errors}
                 if why in ("daily_budget_exhausted","http_429","http_401","http_403") or why.startswith("api_error_"):
                     blocked.add(s.service)
