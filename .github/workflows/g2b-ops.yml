@@ -1,0 +1,73 @@
+name: G2B private collector operations
+run-name: G2B ops ${{ inputs.mode || 'incremental' }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        required: true
+        type: choice
+        description: Explicit operator stage (defaults to read only)
+        default: smoke
+        options: [smoke, day-check, bootstrap, canary, backfill, incremental, rollback]
+      slot:
+        description: KST cycle to resume or run (manual incremental only)
+        required: false
+        type: choice
+        default: morning
+        options: [morning, evening]
+  schedule:
+    - cron: '17 2 * * *'
+    - cron: '17 8 * * *'
+permissions:
+  contents: read
+  actions: read
+# One remote writer, no cancellation of an active run. Pending dispatches may be coalesced by GitHub.
+concurrency:
+  group: g2b-single-writer
+  cancel-in-progress: false
+jobs:
+  operate:
+    if: >-
+      github.repository == 'comus93/g2b-data' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.G2B_SCHEDULE_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Refuse unreviewed release
+        env:
+          APPROVED: ${{ vars.G2B_RELEASE_SHA }}
+        run: test -n "$APPROVED" && test "$GITHUB_SHA" = "$APPROVED" && test "$GITHUB_RUN_ATTEMPT" = "1"
+      - name: Check out reviewed collector
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned upstream without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/upstream" -q
+          git -C "$RUNNER_TEMP/upstream" fetch -q --depth=1 https://github.com/solid-hwan/nara-data-collector.git f669520323672de7303afdb877614f083434f2ce
+          git -C "$RUNNER_TEMP/upstream" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/upstream" rev-parse HEAD)" = f669520323672de7303afdb877614f083434f2ce
+          python3 "$RUNNER_TEMP/upstream/setup-lab.py"
+      - name: Run selected bounded stage (no raw logs or artifacts)
+        env:
+          MODE: ${{ inputs.mode || 'incremental' }}
+          SLOT: ${{ github.event.schedule == '17 8 * * *' && 'evening' || inputs.slot || 'morning' }}
+          G2B_RELEASE_SHA: ${{ vars.G2B_RELEASE_SHA }}
+          G2B_PREFLIGHT_ENABLED: ${{ vars.G2B_PREFLIGHT_ENABLED }}
+          G2B_DAY_ACCEPTED: ${{ vars.G2B_DAY_ACCEPTED }}
+          G2B_BOOTSTRAP_APPROVED: ${{ vars.G2B_BOOTSTRAP_APPROVED }}
+          G2B_MUTATION_APPROVED: ${{ vars.G2B_MUTATION_APPROVED }}
+          G2B_SCHEDULE_ENABLED: ${{ vars.G2B_SCHEDULE_ENABLED }}
+          G2B_DAILY_LIMITS_JSON: ${{ vars.G2B_DAILY_LIMITS_JSON }}
+          G2B_RUN_BUDGET: ${{ vars.G2B_RUN_BUDGET }}
+          G2B_PREFLIGHT_BUDGET: ${{ vars.G2B_PREFLIGHT_BUDGET }}
+          G2B_EXPECT_HEAD: ${{ inputs.mode == 'rollback' && secrets.G2B_EXPECT_HEAD || '' }}
+          GH_ACTIONS_READ_TOKEN: ${{ (inputs.mode == 'smoke' || inputs.mode == 'day-check') && github.token || '' }}
+          DATA_GO_KR_API_KEY: ${{ (inputs.mode == 'smoke' || inputs.mode == 'day-check' || inputs.mode == 'backfill' || inputs.mode == 'incremental' || github.event_name == 'schedule') && secrets.DATA_GO_KR_API_KEY || '' }}
+          G2B_DRIVE_OAUTH: ${{ (inputs.mode != 'smoke' && inputs.mode != 'day-check') && secrets.G2B_DRIVE_OAUTH || '' }}
+          G2B_DRIVE_FOLDER_ID: ${{ (inputs.mode != 'smoke' && inputs.mode != 'day-check') && secrets.G2B_DRIVE_FOLDER_ID || '' }}
+          G2B_DRIVE_FILE_ID: ${{ (inputs.mode != 'smoke' && inputs.mode != 'day-check') && secrets.G2B_DRIVE_FILE_ID || '' }}
+          G2B_DRIVE_CANARY_ID: ${{ (inputs.mode != 'smoke' && inputs.mode != 'day-check') && secrets.G2B_DRIVE_CANARY_ID || '' }}
+        run: '"$RUNNER_TEMP/upstream/.venv/bin/python" -m ops.run "$MODE" --slot "$SLOT"'
