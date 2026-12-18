@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from ops.backfill_rollout import (ABS_BYTES,CALL_BUDGET,GROWTH_BYTES,KST,RUN_SECONDS,
-                                  bounded_initial,main_gate,no_overlap,source_evidence)
+                                  bounded_initial,main_gate,no_overlap,source_evidence,pristine)
 from ops.drive import Drive,Problem,new_db
 from test_drive_uat import Endpoint
 
@@ -68,6 +68,19 @@ class RolloutTests(unittest.TestCase):
                          dict(display_title="G2B ops smoke"),dict(run_started_at="2026-12-18T12:00:00Z")):
                 with self.assertRaises(Problem):source_evidence(opener=FakeHttp(data|mod))
 
+    def test_remote_empty_is_structural_not_local_vacuum_binary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            p=Path(temp)/"remote.db";new_db(p);before=p.read_bytes()
+            with sqlite3.connect(p) as db: db.execute("VACUUM")
+            self.assertNotEqual(p.read_bytes(),before)
+            target=Endpoint(p,"live","known")
+            dest=Path(temp)/"local.db"
+            pristine(target,dest,target.meta())
+            self.assertEqual(dest.read_bytes(),p.read_bytes())
+            with sqlite3.connect(p) as db: db.execute("CREATE TABLE unexpected(k)")
+            bad=Endpoint(p,"live","known")
+            with self.assertRaisesRegex(Problem,"structurally pristine"):pristine(bad,dest,bad.meta())
+
     def test_40_call_path_and_verified_checkpoint_only(self):
         with tempfile.TemporaryDirectory() as temp:
             for pages,status in ((0,75),(1,1),(1,75)):
@@ -75,6 +88,7 @@ class RolloutTests(unittest.TestCase):
                 p=root/"stage.db";seed=root/"fixture.db";new_db(seed)
                 target=Endpoint(seed,"live","known")
                 target.props0["testedSha"]="b"*40
+                target.props0["testedHead"]=target.head
                 now=datetime.now(KST)
                 day=now.date().isoformat()
                 def fixture(path,args,collect=False):
