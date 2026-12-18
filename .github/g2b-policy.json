@@ -16,5 +16,5 @@
   "preflight_budget": 115,
   "backfill_enabled": false,
   "backfill_until_kst": null,
-  "drive_uat_approved": true
+  "drive_uat_approved": false
 }
