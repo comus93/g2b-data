@@ -59,6 +59,7 @@ def invoke(event,mode,slot):
         hits=subprocess.check_output(["git","rev-list","--count","HEAD","--",name],text=True).strip()
         if hits!="1": raise ValueError("one-time rollout request must be its first historical commit")
         ghwrite("G2B_INITIAL_ROLLOUT",mode,os.environ["GITHUB_ENV"])
+        ghwrite("G2B_ROLLOUT_REQUEST_KST_DAY",today.isoformat(),os.environ["GITHUB_ENV"])
         ghwrite("G2B_SOURCE_PREFLIGHT_KST_DAY",approved_day.isoformat(),os.environ["GITHUB_ENV"])
         ghwrite("G2B_SOURCE_PREFLIGHT_RUN_ID",str(source_run),os.environ["GITHUB_ENV"])
     elif mode=="drive-uat":
