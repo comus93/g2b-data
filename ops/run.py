@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
@@ -77,7 +77,7 @@ def preflight_slots(mode,now):
     # Old-day reruns are refused, so created_at is a stable budget day. No code from event inputs.
     repo=os.environ.get("GITHUB_REPOSITORY",""); run=os.environ.get("GITHUB_RUN_ID","")
     if repo!="comus93/g2b-data" or not run.isdigit(): fail("official repo Actions context required")
-    day=now.date(); start=datetime.combine(day,datetime.min.time(),KST).isoformat()
+    day=now.date(); start=datetime.combine(day,datetime.min.time(),KST).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     url=f"https://api.github.com/repos/{repo}/actions/workflows/g2b-ops.yml/runs?"+urlencode({"created":">="+start,"per_page":100})
     req=Request(url,headers={"Authorization":"Bearer "+os.environ["GH_ACTIONS_READ_TOKEN"],"Accept":"application/vnd.github+json"})
     try:
@@ -120,6 +120,7 @@ def account(d,path,day,old,actual,base):
     prop(d,"quotaBooked",",".join(str(x+latest[k]-old[k]) for x,k in zip(base,SERVICES)))
 
 def execute(mode,path,now,slot):
+    from .evidence import print_probe,print_day
     if mode not in MODES: fail("invalid operator mode")
     if (os.getenv("GITHUB_REPOSITORY")!="comus93/g2b-data" or os.getenv("GITHUB_REF")!="refs/heads/main"
             or os.getenv("GITHUB_RUN_ATTEMPT")!="1" or not re.fullmatch(r"[a-f0-9]{40}",os.getenv("GITHUB_SHA",""))
@@ -140,9 +141,13 @@ def execute(mode,path,now,slot):
         preflight_slots(mode,now)
         n=5 if mode=="smoke" else min(pre,run)
         if min(limits.values())<pre+5: fail("preflight allowance exceeds daily per-service cap")
-        date=(now.date()-timedelta(days=1)).isoformat()
-        status=core(["smoke" if mode=="smoke" else "day","--date",date,"--budget","20","--run-budget",str(n)],path,limits={k:n for k in SERVICES})
-        if status!=0: fail("live probe/day incomplete; no release, no retry this KST day")
+        day_arg=os.getenv("G2B_TARGET_DAY") or (now.date()-timedelta(days=1)).isoformat()
+        chosen=date.fromisoformat(day_arg)
+        if not 1<=(now.date()-chosen).days<=7: fail("choose completed KST day within last 7 days")
+        date_text=chosen.isoformat()
+        status=core(["smoke" if mode=="smoke" else "day","--date",date_text,"--budget","20","--run-budget",str(n)],path,limits={k:n for k in SERVICES})
+        complete=print_probe(path,date_text) if mode=="smoke" else (path.is_file() and print_day(path,date_text))
+        if status!=0 or not complete: fail("live probe/day incomplete; no release, no retry this KST day")
         if mode=="day-check":
             verify(path); print("verified aggregate rows",json.dumps(counts(path),sort_keys=True))
         return
