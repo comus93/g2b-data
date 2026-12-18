@@ -128,8 +128,12 @@ def account(d,path,day,old,actual,base):
     if any(not old[k]<=latest[k]<=actual[k] for k in SERVICES): fail("quota counters inconsistent; reserved balance retained")
     prop(d,"quotaBooked",",".join(str(x+latest[k]-old[k]) for x,k in zip(base,SERVICES)))
 
+# Consent binds this UAT to the separately supplied owner-designated folder.
+# Public code stores its digest, not the actual private folder identifier.
+UAT_PARENT_SHA256 = "cb04d5e01388aeda639165d521422ac5e1a7bb10147f2397aea96f85d6a25f99"
+
 def drive_uat(path):
-    pair=Drive.configured_pair()
+    pair=Drive.configured_pair(expected_parent_sha256=UAT_PARENT_SHA256)
     live,canary=pair["live"],pair["canary"]
     new_db(path)
     live.check_folder()
