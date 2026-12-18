@@ -12,7 +12,7 @@ BOOLS=("preflight_enabled","day_accepted","bootstrap_approved","mutation_approve
 UAT_REQUEST=".github/g2b-drive-uat-request.json"
 ROLLOUT={"backfill-readiness":".github/g2b-backfill-readiness-request.json",
          "first-backfill":".github/g2b-first-backfill-request.json"}
-ROLLOUT_KEYS={"backfill_readiness_approved","first_backfill_approved","source_preflight_kst_day"}
+ROLLOUT_KEYS={"backfill_readiness_approved","first_backfill_approved","source_preflight_kst_day","source_preflight_run_id"}
 def utc_today():
     return datetime.now(ZoneInfo("Asia/Seoul")).date()
 def ghwrite(name,value,file):
@@ -48,6 +48,8 @@ def invoke(event,mode,slot):
             raise ValueError("one-time rollout must be separately approved, audited and isolated")
         today=utc_today()
         approved_day=date.fromisoformat(p["source_preflight_kst_day"])
+        source_run=p["source_preflight_run_id"]
+        if type(source_run) is not int or not 0<source_run<10**16: raise ValueError("independent source run reference missing")
         if approved_day>today or (mode=="first-backfill" and approved_day>=today):
             raise ValueError("initial collection cannot be on a read-only preflight KST date")
         name=ROLLOUT[mode]
@@ -58,6 +60,7 @@ def invoke(event,mode,slot):
         if hits!="1": raise ValueError("one-time rollout request must be its first historical commit")
         ghwrite("G2B_INITIAL_ROLLOUT",mode,os.environ["GITHUB_ENV"])
         ghwrite("G2B_SOURCE_PREFLIGHT_KST_DAY",approved_day.isoformat(),os.environ["GITHUB_ENV"])
+        ghwrite("G2B_SOURCE_PREFLIGHT_RUN_ID",str(source_run),os.environ["GITHUB_ENV"])
     elif mode=="drive-uat":
         if (event!="push" or os.environ.get("GITHUB_RUN_ATTEMPT")!="1"
                 or not p.get("drive_uat_approved",False)
