@@ -15,7 +15,7 @@ from time import perf_counter
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request
-from .drive import Drive, NoRedirect, Problem, dig, new_db, sqlite_ok, build_opener
+from .drive import Drive, NoRedirect, Problem, dig, sqlite_ok, build_opener
 from .run import END, KST, SERVICES, START, account, counts, counters, enabled, fail, reserve
 
 ABS_BYTES=512*1024*1024
@@ -119,25 +119,40 @@ def main_gate(mode,now):
     if mode=="first-backfill" and (now.replace(hour=23,minute=59,second=59)-now).total_seconds()<1800:
         fail("not enough time in current KST quota day")
 
+def pristine(target,path,meta):
+    target.check(meta)
+    size=int(meta.get("size",-1))
+    if not 512<=size<=65536:
+        fail("empty SQLite receipt has an unexpected byte size")
+    target.download(path,meta)
+    with sqlite3.connect(path.resolve().as_uri()+"?mode=ro&immutable=1",uri=True) as db:
+        if (db.execute("PRAGMA user_version").fetchone()[0]!=0
+                or db.execute("PRAGMA page_count").fetchone()[0]!=1
+                or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None):
+            fail("canonical or canary is not structurally pristine SQLite")
+    target.require_head(meta)
+
 def ready(path,env=os.environ):
     pair=Drive.configured_pair()
     live,canary=pair["live"],pair["canary"]
     live.check_folder()
-    new_db(path)
-    canonical=live.bootstrap_target(path)
-    if canonical is None: fail("the exact canonical Drive UAT file was not found")
+    canonical=live.meta()
+    live.check(canonical)
     props=canonical.get("appProperties",{})
     if props.get("pendingGood") or props.get("baselineReady")=="true":
         fail("readiness only admits the empty canonical release")
-    t=perf_counter(); live.assert_same_snapshot(path,canonical)
+    t=perf_counter(); pristine(live,path,canonical)
     mark("canonical_verified_read_only_before",t,bytes=path.stat().st_size)
 
     t=perf_counter(); canary.check_folder()
-    initial=canary.bootstrap_target(path)
-    if initial is None or initial.get("appProperties",{}).get("pendingGood"):
+    initial=canary.meta()
+    canary.check(initial)
+    if initial.get("appProperties",{}).get("pendingGood"):
         fail("previously verified pristine synthetic canary is required")
     probe=path.with_name("synthetic-canary.db")
-    canary.download(probe,initial)
+    clean=path.with_name("original-canary.db")
+    pristine(canary,clean,initial)
+    shutil.copyfile(clean,probe)
     with sqlite3.connect(probe) as db:
         db.execute("CREATE TABLE g2b_readiness_fixture(k INTEGER PRIMARY KEY)")
         db.execute("INSERT INTO g2b_readiness_fixture VALUES(1)")
@@ -145,11 +160,11 @@ def ready(path,env=os.environ):
     updated=canary.publish(probe,initial)
     canary.check_folder()
     restored=canary.restore(probe,updated,updated["headRevisionId"])
-    canary.assert_same_snapshot(path,restored)
+    canary.assert_same_snapshot(clean,restored)
     mark("release_canary_verified",t,same_id=True,readback=True,rollback=True)
 
     t=perf_counter(); live.check_folder();live.assert_same_snapshot(path,canonical)
-    live.props({"testedSha":env["G2B_RELEASE_SHA"]})
+    live.props({"testedSha":env["G2B_RELEASE_SHA"],"testedHead":canonical["headRevisionId"]})
     live.require_head(canonical)
     mark("release_readiness_recorded",t,canonical_bytes_and_head_unchanged=True,procurement_calls=0)
 
@@ -193,17 +208,16 @@ def bounded_initial(path,now):
     st=perf_counter()
     d=Drive.from_env("live")
     d.check_folder()
-    seed=path.with_name("empty-reference.db");new_db(seed)
-    m=d.bootstrap_target(seed)
-    if m is None: fail("canonical UAT database not found")
+    m=d.meta(); d.check(m)
     app=m.get("appProperties",{})
-    if app.get("testedSha")!=os.environ["G2B_RELEASE_SHA"] or app.get("pendingGood") or app.get("baselineReady")=="true":
+    if (app.get("testedSha")!=os.environ["G2B_RELEASE_SHA"] or app.get("testedHead")!=m.get("headRevisionId")
+            or app.get("pendingGood") or app.get("baselineReady")=="true"):
         fail("release canary proof or pristine canonical state is missing")
     if int(m.get("size",-1))>ABS_BYTES: fail("canonical database is larger than the admitted snapshot size")
     storage_admit(d,path)
     t=perf_counter()
-    d.download(path,m)
-    if dig(seed,"sha256")!=dig(path,"sha256"): fail("canonical does not match the expected empty database")
+    pristine(d,path,m)
+    original_bytes=path.stat().st_size
     mark("canonical_download_checked",t,bytes=path.stat().st_size,sqlite_integrity=True)
     if json.loads(os.environ["G2B_DAILY_LIMITS_JSON"])!=TOUCH_LIMITS:
         fail("initial historical slice restricted to 120 daily attempts per service")
@@ -229,7 +243,7 @@ def bounded_initial(path,now):
     print(json.dumps({"service_attempts":used,"pause_reason":typed if typed in reasons else None},sort_keys=True),flush=True)
     if status not in (0,75): fail("initial slice failed; valid Drive data not updated and conservative attempt reserve retained")
     if type(tries) is not int or not 0<tries<=n: fail("missing or invalid attempt count; refusing to publish")
-    if path.stat().st_size>ABS_BYTES or path.stat().st_size-seed.stat().st_size>GROWTH_BYTES:
+    if path.stat().st_size>ABS_BYTES or path.stat().st_size-original_bytes>GROWTH_BYTES:
         fail("candidate exceeds the verified cap; refusing to publish")
     full=status==0
     verify,check=command(path,["verify"]+(["--start",START,"--end",END] if full else []))
