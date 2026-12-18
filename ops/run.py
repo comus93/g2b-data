@@ -1,0 +1,207 @@
+"""Gated Actions entry point. No DB, sample row, private file ID or raw child output in logs."""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+from .drive import Drive, Problem, dig, new_db, sqlite_ok
+
+KST=ZoneInfo("Asia/Seoul")
+START,END="2026-09-19","2026-12-17"
+SERVICES=("bids","awards","contracts","standard","process")
+LIVE=("smoke","day-check")
+MODES=(*LIVE,"bootstrap","canary","backfill","incremental","rollback")
+def fail(msg): raise Problem(msg)
+def enabled(name):
+    return os.environ.get(name,"")=="true"
+
+def ints():
+    try:
+        limits=json.loads(os.environ["G2B_DAILY_LIMITS_JSON"])
+        budget=int(os.environ["G2B_RUN_BUDGET"])
+        if set(limits)!=set(SERVICES) or any(type(x)!=int or x<1 for x in limits.values()) or not 1<=budget<=100000:
+            raise ValueError()
+    except (KeyError,ValueError,TypeError): fail("set verified service-level daily allowances and per-run budget")
+    return limits,budget
+
+def window(now,slot):
+    target=now.date()
+    times={"morning":(11,17),"evening":(17,17)}
+    if slot not in times: fail("choose morning or evening")
+    h,m=times[slot]
+    at=now.replace(hour=h,minute=m,second=0,microsecond=0)
+    if now<at: fail("requested schedule slot is in the future")
+    return target.isoformat(),at.isoformat(),target.weekday()==6 and slot=="evening"
+
+def core(args,path,*,limits=None):
+    # No Drive secret, GH token or unrelated env propagated to the collector/upstream.
+    allow=("PATH","HOME","LANG","LC_ALL","TZ","PYTHONPATH","DATA_GO_KR_API_KEY")
+    env={k:os.environ[k] for k in allow if k in os.environ}
+    if limits is not None: env["G2B_DAILY_LIMITS_JSON"]=json.dumps(limits)
+    env["PYTHONDONTWRITEBYTECODE"]="1"
+    cmd=[sys.executable,"-m","g2b",args[0],"--db",str(path),*args[1:]]
+    # Child output may contain private records or upstream errors; not public CI output.
+    result=subprocess.run(cmd,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                          stdin=subprocess.DEVNULL,timeout=3300,check=False)
+    print("collector mode=%s exit=%d" % (args[0],result.returncode),flush=True)
+    return result.returncode
+
+def verify(path,full=False):
+    if core(["verify"]+(["--start",START,"--end",END] if full else []),path)!=0: fail("collector integrity/coverage gate failed")
+    sqlite_ok(path)
+
+def counters(path,kstday):
+    with sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True) as db:
+        has=db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='quota_usage'").fetchone()[0]
+        seen=dict(db.execute("SELECT service,attempts FROM quota_usage WHERE kst_day=?",(kstday,))) if has else {}
+    if set(seen)-set(SERVICES) or any(type(v)!=int or v<0 for v in seen.values()): fail("unexpected quota ledger")
+    return {k:seen.get(k,0) for k in SERVICES}
+
+def counts(path):
+    tables=("bids","awards","contracts","contract_parties","contract_history","source_records",
+            "procurement_process","collection_state","collection_runs")
+    with sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True) as db:
+        existing={x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        return {t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables if t in existing}
+
+def preflight_slots(mode,now):
+    # No Drive needed for sample. Read-only Actions history prevents arbitrary same-day replay.
+    # Old-day reruns are refused, so created_at is a stable budget day. No code from event inputs.
+    repo=os.environ.get("GITHUB_REPOSITORY",""); run=os.environ.get("GITHUB_RUN_ID","")
+    if repo!="comus93/g2b-data" or not run.isdigit(): fail("official repo Actions context required")
+    day=now.date(); start=datetime.combine(day,datetime.min.time(),KST).isoformat()
+    url=f"https://api.github.com/repos/{repo}/actions/workflows/g2b-ops.yml/runs?"+urlencode({"created":">="+start,"per_page":100})
+    req=Request(url,headers={"Authorization":"Bearer "+os.environ["GH_ACTIONS_READ_TOKEN"],"Accept":"application/vnd.github+json"})
+    try:
+        with urlopen(req,timeout=30) as r: response=json.load(r)
+    except Exception: fail("unable to verify same-day preflight history")
+    runs=response.get("workflow_runs",[])
+    if response.get("total_count",101)>100 or not any(str(x.get("id"))==run for x in runs): fail("cannot bound preflight history")
+    for x in runs:
+        if str(x["id"])!=run and x.get("display_title")=="G2B ops "+mode:
+            fail("same KST-day preflight already requested; no repeated key consumption")
+
+def prop(d,k,v):
+    d.request("PATCH",d.base,data={"appProperties":{k:str(v)}})
+    if d.meta().get("appProperties",{}).get(k)!=str(v): fail("Drive app metadata persistence failed")
+
+def reserve(d,original,path,day,limits,run,preflight):
+    d.require_head(original)
+    p=d.meta().get("appProperties",{}); old=counters(path,day)
+    used=[int(i) for i in p["quotaBooked"].split(",")] if p.get("quotaDay")==day else [0]*len(SERVICES)
+    if len(used)!=len(SERVICES) or min(used)<0: fail("malformed daily reservation record")
+    used=[max(used[i],old[k]) for i,k in enumerate(SERVICES)]
+    # Permanently reserve preflight envelope: one smoke (5 max by spec) + one day job.
+    # This intentionally under-spends the service cap. For other apps, set a separate allocation.
+    room=[limits[k]-preflight-x for k,x in zip(SERVICES,used)]
+    if max(room)<=0: fail("KST quota exhausted; retry next day")
+    n=min(run,max(room))
+    allot={k:min(n,max(0,r)) for k,r in zip(SERVICES,room)}
+    # Authorized core cap is prior persisted attempts + new service-specific allowance.
+    actual={k:old[k]+v for k,v in allot.items()}
+    # Preserve zero allowances. Core must reject/refuse those services without an HTTP call.
+    booked=[x+allot[k] for x,k in zip(used,SERVICES)]
+    rec={"quotaDay":day,"quotaBooked":",".join(map(str,booked))}
+    d.request("PATCH",d.base,data={"appProperties":rec})
+    if any(d.meta().get("appProperties",{}).get(k)!=v for k,v in rec.items()): fail("quota reservation not durable")
+    return n,old,actual,used
+
+def account(d,path,day,old,actual,base):
+    latest=counters(path,day)
+    if any(not old[k]<=latest[k]<=actual[k] for k in SERVICES): fail("quota counters inconsistent; reserved balance retained")
+    prop(d,"quotaBooked",",".join(str(x+latest[k]-old[k]) for x,k in zip(base,SERVICES)))
+
+def execute(mode,path,now,slot):
+    if mode not in MODES: fail("invalid operator mode")
+    if (os.getenv("GITHUB_REPOSITORY")!="comus93/g2b-data" or os.getenv("GITHUB_REF")!="refs/heads/main"
+            or os.getenv("GITHUB_RUN_ATTEMPT")!="1" or not re.fullmatch(r"[a-f0-9]{40}",os.getenv("GITHUB_SHA",""))
+            or os.getenv("G2B_RELEASE_SHA")!=os.environ["GITHUB_SHA"]):
+        fail("run from independently reviewed main SHA only; reruns disabled")
+    event=os.getenv("GITHUB_EVENT_NAME")
+    if event=="schedule" and (mode!="incremental" or not enabled("G2B_SCHEDULE_ENABLED")): fail("schedule is not enabled")
+    if event not in ("schedule","workflow_dispatch"): fail("unsupported event")
+    if mode in LIVE or mode in ("backfill","incremental"):
+        if (now.replace(hour=23,minute=59,second=59)-now)<timedelta(minutes=65):
+            fail("too close to KST midnight for a bounded quota day")
+        limits,run=ints()
+        try: pre=int(os.environ["G2B_PREFLIGHT_BUDGET"])
+        except (ValueError,KeyError): fail("set preflight budget reservation")
+        if not 5<=pre<=100000: fail("invalid preflight ceiling")
+    if mode in LIVE:
+        if not enabled("G2B_PREFLIGHT_ENABLED") or event!="workflow_dispatch": fail("live preflight not enabled")
+        preflight_slots(mode,now)
+        n=5 if mode=="smoke" else min(pre,run)
+        if min(limits.values())<pre+5: fail("preflight allowance exceeds daily per-service cap")
+        date=(now.date()-timedelta(days=1)).isoformat()
+        status=core(["smoke" if mode=="smoke" else "day","--date",date,"--budget","20","--run-budget",str(n)],path,limits={k:n for k in SERVICES})
+        if status!=0: fail("live probe/day incomplete; no release, no retry this KST day")
+        if mode=="day-check":
+            verify(path); print("verified aggregate rows",json.dumps(counts(path),sort_keys=True))
+        return
+    if not enabled("G2B_MUTATION_APPROVED"): fail("private Drive mutation not enabled")
+    if mode=="bootstrap":
+        if not enabled("G2B_BOOTSTRAP_APPROVED"): fail("explicit create-only bootstrap required")
+        new_db(path)
+        for role in ("canary","live"): Drive.from_env(role).initialize(path)
+        print("App-created SQLite targets ready; owner must move both into configured private folder.")
+        return
+    canary=Drive.from_env("canary"); cm=canary.meta();canary.check(cm)
+    if mode=="canary":
+        canary.download(path,cm)
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS test_probe(k INTEGER)")
+            db.execute("INSERT INTO test_probe VALUES (1)")
+        cm2=canary.publish(path,cm)
+        canary.download(path,cm2,rid=cm["headRevisionId"])
+        restored=canary.publish(path,cm2)
+        if restored.get("md5Checksum")!=cm.get("md5Checksum"): fail("canary restore mismatch")
+        prop(canary,"testedSha",os.environ["GITHUB_SHA"])
+        print("Private canary update, head re-read, pinned revision restore and hash verified.")
+        return
+    if cm.get("appProperties",{}).get("testedSha")!=os.environ["GITHUB_SHA"]:
+        fail("run canary against this reviewed release first")
+    d=Drive.from_env("live"); original=d.meta();d.download(path,original)
+    if mode=="rollback":
+        pins=original.get("appProperties",{}).get("managedPins","").split(",")
+        if not (pins[-1] and original["headRevisionId"]==os.getenv("G2B_EXPECT_HEAD")):
+            fail("rollback requires exact current head secret and prior app-managed pin")
+        d.download(path,original,rid=pins[-1])
+        prop(d,"baselineReady","false"); d.publish(path,original)
+        print("Restored most recent app-managed pinned revision; baseline must be revalidated.")
+        return
+    if not enabled("G2B_DAY_ACCEPTED"): fail("5-service and complete-day data/coverage must be independently accepted")
+    if mode=="incremental" and original.get("appProperties",{}).get("baselineReady")!="true":
+        fail("validated 90-day initial baseline required")
+    today=now.date().isoformat()
+    n,old,actual,base=reserve(d,original,path,today,limits,run,pre+5)
+    if mode=="backfill": cmd=["backfill","--start",START,"--end",END]
+    else:
+        target,asof,sun=window(now,slot)
+        cmd=["incremental","--date",target,"--as-of",asof]+(["--reconcile"] if sun else [])
+    status=core(cmd+["--budget","20","--run-budget",str(n)],path,limits=actual)
+    if status not in (0,75): fail("collector failed; prior DB kept and quota reserve retained")
+    verify(path,full=(mode=="backfill" and status==0))
+    if d.require_head(original).get("appProperties",{}).get("quotaDay")!=today: fail("budget day changed")
+    d.publish(path,original)
+    if mode=="backfill" and status==0: prop(d,"baselineReady","true")
+    account(d,path,today,old,actual,base)
+    print("phase="+("checked-partial" if status==75 else "complete")+" size="+str(path.stat().st_size)+" aggregate_rows="+json.dumps(counts(path),sort_keys=True))
+    if status==75: fail("validated checkpoint saved; unfinished work will resume; this is not a completed collection")
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument("mode",choices=MODES);p.add_argument("--slot",choices=["morning","evening"],default="morning")
+    args=p.parse_args()
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as work: execute(args.mode,Path(work)/"g2b.db",datetime.now(KST),args.slot)
+if __name__=="__main__":
+    try: main()
+    except Problem as e: sys.exit("G2B operation stopped: "+str(e))
+    except Exception as e: sys.exit("G2B operation stopped: "+type(e).__name__)  # never raw provider/child text
