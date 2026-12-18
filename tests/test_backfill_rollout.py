@@ -84,7 +84,7 @@ class RolloutTests(unittest.TestCase):
                     if status==75 and pages==1: bounded_initial(p,now,{})
                     else:
                         expected="no verified page" if not pages else "initial slice failed"
-                        with self.assertRaisesRegex(Problem,expected): bounded_initial(p,now)
+                        with self.assertRaisesRegex(Problem,expected): bounded_initial(p,now,{})
                 self.assertEqual(target.published,int(status==75 and pages==1))
                 if target.published:
                     self.assertEqual(target.props0["baselineReady"],"false")
