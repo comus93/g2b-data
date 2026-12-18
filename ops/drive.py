@@ -16,6 +16,8 @@ API = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 TOKEN = "https://oauth2.googleapis.com/token"
 SCOPE = "https://www.googleapis.com/auth/drive.file"
+FULL_SCOPE = "https://www.googleapis.com/auth/drive"
+FOLDER_FIELDS = "id,mimeType,trashed,ownedByMe,driveId,shared,permissions(type,role),capabilities(canAddChildren)"
 CHUNK = 8 * 1024 * 1024
 FIELDS = "id,name,parents,trashed,ownedByMe,driveId,headRevisionId,md5Checksum,size,appProperties,permissions(type,role),capabilities(canEdit)"
 REV = "id,md5Checksum,size,keepForever"
@@ -68,6 +70,10 @@ class Drive:
 
     @classmethod
     def from_env(cls, role):
+        return cls.configured_pair()[role]
+
+    @classmethod
+    def configured_pair(cls):
         try:
             v=json.loads(os.environ["G2B_DRIVE_OAUTH"])
             data=urlencode({k:v[k] for k in ("client_id","client_secret","refresh_token")} |
@@ -77,14 +83,21 @@ class Drive:
         try:
             with build_opener(NoRedirect()).open(Request(TOKEN,data=data),timeout=45) as r:
                 auth=json.load(r)
-        except HTTPError as ex: raise Remote(ex.code) from None
+        except HTTPError as ex:
+            try:
+                code=json.loads(ex.read(8192)).get("error")
+            except (ValueError, TypeError, AttributeError, OSError):
+                code=None
+            if code in ("invalid_grant","invalid_client","unauthorized_client"):
+                raise Problem("OAuth refresh rejected: "+code) from None
+            raise Remote(ex.code) from None
         except (URLError, OSError, ValueError): raise Problem("OAuth refresh unavailable") from None
-        if set(auth.get("scope","").split()) != {SCOPE} or not auth.get("access_token"):
-            raise Problem("OAuth must grant only drive.file; check consent/scopes")
+        if set(auth.get("scope","").split()) not in ({SCOPE},{FULL_SCOPE}) or not auth.get("access_token"):
+            raise Problem("OAuth grant must explicitly be only drive.file or drive")
         live,canary=opaque(os.getenv("G2B_DRIVE_FILE_ID")),opaque(os.getenv("G2B_DRIVE_CANARY_ID"))
-        if live==canary: raise Problem("canary and production IDs must differ")
-        return cls(auth["access_token"], live if role=="live" else canary,
-                   os.getenv("G2B_DRIVE_FOLDER_ID"), role)
+        folder=opaque(os.getenv("G2B_DRIVE_FOLDER_ID"))
+        if len({live,canary,folder})!=3: raise Problem("production, canary and folder identifiers must differ")
+        return {r:cls(auth["access_token"],i,folder,r) for r,i in (("live",live),("canary",canary))}
 
     def request(self, method, url, *, data=None, params=None, headers=None, stream=None):
         hdr={"Authorization":"Bearer "+self.token, **(headers or {})}
@@ -111,7 +124,17 @@ class Drive:
     def meta(self):
         return self.request("GET",self.base,params={"fields":FIELDS})[2]
 
-    def check(self, m, *, root_ok=False):
+    def check_folder(self):
+        # No list/search; only the owner-authorized exact folder ID.
+        folder=self.request("GET",API+"/"+self.parent,params={"fields":FOLDER_FIELDS})[2]
+        if not (folder.get("id")==self.parent and folder.get("mimeType")=="application/vnd.google-apps.folder"
+                and folder.get("trashed") is False and folder.get("ownedByMe") is True
+                and folder.get("shared") is False and not folder.get("driveId")
+                and folder.get("capabilities",{}).get("canAddChildren") is True
+                and folder.get("permissions")==[{"role":"owner","type":"user"}]):
+            raise Problem("configured destination is not a private writable owner-only My Drive folder")
+
+    def check(self, m):
         p=m.get("appProperties",{})
         permissions=m.get("permissions",[])
         if not (m.get("id")==self.id and m.get("name")==self.name
@@ -119,7 +142,7 @@ class Drive:
                 and m.get("capabilities",{}).get("canEdit") and permissions
                 and all(x.get("role")=="owner" and x.get("type")=="user" for x in permissions)
                 and p.get("collector")==TAG and p.get("role")==self.role
-                and (root_ok or m.get("parents")==[self.parent])):
+                and m.get("parents")==[self.parent]):
             raise Problem("wrong file, folder, ownership, permissions or app marker")
 
     def rev(self, rid):
@@ -138,7 +161,7 @@ class Drive:
     def upload(self,path,*,create=False):
         total=os.path.getsize(path)
         meta=({"id":self.id,"name":self.name,"mimeType":"application/x-sqlite3",
-               "appProperties":{"collector":TAG,"role":self.role}} if create else {})
+               "parents":[self.parent],"appProperties":{"collector":TAG,"role":self.role}} if create else {})
         _,headers,_=self.request("POST" if create else "PATCH",UPLOAD+("" if create else "/"+self.id),
                 params={"uploadType":"resumable","fields":FIELDS},data=meta,
                 headers={"X-Upload-Content-Type":"application/x-sqlite3","X-Upload-Content-Length":str(total)})
@@ -155,15 +178,36 @@ class Drive:
                 if end==total-1 and st not in (200,201):
                     raise Problem("upload is not committed")
 
-    def initialize(self,path):
-        # Only explicit bootstrap for user-preallocated ID. Never select by name, overwrite, or fallback.
+    def bootstrap_target(self,path):
+        # An existing file is admissible only as an exact, read-only pristine target.
         try: m=self.meta()
         except Remote as ex:
             if ex.status!=404: raise
-            self.upload(path,create=True)
-            m=self.meta()
-        self.check(m,root_ok=True)
-        if m.get("md5Checksum")!=dig(path): raise Problem("bootstrap target is not our empty database")
+            return None
+        self.check(m)
+        if m.get("md5Checksum")!=dig(path) or int(m.get("size",-1))!=os.path.getsize(path):
+            raise Problem("existing target is not the expected empty bootstrap snapshot")
+        return m
+
+    def initialize(self,path):
+        # Both reserved ID and parent are exact; no name search and no update path for existing files.
+        self.check_folder()
+        m=self.bootstrap_target(path)
+        if m is not None:
+            self.assert_same_snapshot(path,m)
+            return m, False
+        self.upload(path,create=True)
+        m=self.meta(); self.check(m)
+        self.assert_same_snapshot(path,m)
+        return m, True
+
+    def assert_same_snapshot(self,path,m):
+        with tempfile.TemporaryDirectory() as tmp:
+            remote=Path(tmp)/"verify.db"
+            self.download(remote,m)
+            if os.path.getsize(remote)!=os.path.getsize(path) or dig(remote,"sha256")!=dig(path,"sha256"):
+                raise Problem("Drive snapshot bytes differ from expected SQLite")
+        self.require_head(m)
 
     def require_head(self, original):
         current=self.meta(); self.check(current)
