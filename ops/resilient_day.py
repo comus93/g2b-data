@@ -110,7 +110,16 @@ def safe_child(receipt):
     conditional=receipt.get("conditional_process",{})
     aggregate={k:n for k,n in conditional.items() if k in ("finished","returned_empty","pending","blocked")
                and type(n) is int and n>=0} if isinstance(conditional,dict) else {}
-    return {"service_errors":errs,"conditional_process":aggregate}
+    extra=receipt.get("transport_retries")
+    valid_extra=type(extra) is int and 0<=extra<=RETRIES
+    planned_types=receipt.get("transport_retry_reasons")
+    found=None
+    if valid_extra and isinstance(planned_types,dict) and set(planned_types)<={"connection_reset","network_timeout"}:
+        if all(type(n) is int and 0<=n<=RETRIES for n in planned_types.values()) and sum(planned_types.values())==extra:
+            found=planned_types
+    return {"service_errors":errs,"conditional_process":aggregate,
+            "final_reason":safe_reason(receipt.get("reason")),"extra_transport_attempts":extra if valid_extra else None,
+            "admitted_retry_types":found}
 
 def day_bounds(path):
     from g2b.streams import STREAMS
@@ -138,7 +147,7 @@ def full_day():
                PYTHONDONTWRITEBYTECODE="1")
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as work:
-        path=Path(work)/"day.db";t=perf_counter();rc=None
+        path=Path(work)/"day.db";t=perf_counter();rc=None; raw_receipt={}; typed={}
         cmd=[sys.executable,"-m","g2b","day","--db",str(path),"--date",SOURCE,"--budget","20",
              "--run-budget",str(CAP),"--fail-fast","--transport-retries",str(RETRIES)]
         try:
@@ -148,7 +157,8 @@ def full_day():
             if len(r.stdout)<=65536:
                 try:
                     report=json.loads(r.stdout)
-                    print(json.dumps(safe_child(report),sort_keys=True),flush=True)
+                    typed=safe_child(report); raw_receipt=report
+                    print(json.dumps(typed,sort_keys=True),flush=True)
                 except (ValueError,TypeError,AttributeError):pass
         except subprocess.TimeoutExpired:
             print("20-minute hard watchdog stopped the provider-facing run; no further calls.",flush=True)
@@ -158,6 +168,9 @@ def full_day():
               "core_exit":rc,"coverage_lower_bound":day_bounds(path)},sort_keys=True),flush=True)
         good=path.is_file() and print_day(path,SOURCE)
         if rc!=0 or not good: stop("exact full-day evidence incomplete; temporary DB discarded, no deployment authorization")
+        if (type(raw_receipt.get("attempted_calls")) is not int or raw_receipt["attempted_calls"]!=sum(usage.values())
+                or typed.get("extra_transport_attempts") is None):
+            stop("core transport-attempt receipt does not match its SQLite ledger")
         if sum(usage.values())>CAP or any(usage[k]+SPENT[k]>CAP for k in SERVICES):
             stop("source evidence exceeded the authorized admitted limits")
         print("Verified Dec17 primary source counts and bounded conditional process; aggregate rows: "+
