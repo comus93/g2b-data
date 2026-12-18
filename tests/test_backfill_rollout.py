@@ -77,7 +77,7 @@ class RolloutTests(unittest.TestCase):
                     return 0,dict(mode=mode,backfill_summary=dict(
                         dates_planned=90,streams_planned=2340,dates_complete=0,received_pages=pages))
                 limits=json.dumps(dict.fromkeys(("bids","awards","contracts","standard","process"),120))
-                with patch.dict(os.environ,{"G2B_DAILY_LIMITS_JSON":limits,"G2B_RELEASE_SHA":"b"*40},clear=True), \
+                with patch.dict(os.environ,{"G2B_DAILY_LIMITS_JSON":limits,"G2B_RELEASE_SHA":"b"*40,"GITHUB_RUN_ID":"5555","GITHUB_SHA":"c"*40},clear=True), \
                      patch.object(Drive,"from_env",return_value=target),patch("ops.backfill_rollout.permit_first",return_value={"bids":498,"awards":0,"contracts":0,"standard":0,"process":0}), \
                      patch("ops.backfill_rollout.storage_admit"),patch("ops.backfill_rollout.command",side_effect=fixture), \
                      redirect_stdout(StringIO()) as out:
@@ -88,10 +88,15 @@ class RolloutTests(unittest.TestCase):
                 self.assertEqual(target.published,int(status==75 and pages==1))
                 if target.published:
                     self.assertEqual(target.props0["baselineReady"],"false")
+                    self.assertEqual(target.props0["checkpointGithubRun"],"5555")
+                    self.assertEqual(target.props0["checkpointGithubHead"],"c"*40)
+                    self.assertEqual(target.props0["verifiedCheckpointHead"],target.head)
+                    self.assertNotIn(target.head,out.getvalue())
                     self.assertIn("checkpoint_incomplete_not_promoted",out.getvalue())
                     self.assertNotIn("opaque-unit",out.getvalue())
                     self.assertEqual(target.props0["quotaBooked"],"1,0,0,0,0")
                 else:
+                    self.assertNotIn("checkpointGithubRun",target.props0)
                     self.assertEqual(target.props0["quotaBooked"],"2,40,40,40,40")
 
 if __name__=="__main__":unittest.main()
