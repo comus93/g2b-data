@@ -1,0 +1,26 @@
+# Root only: secrets and persisted source responses do not belong in this public repo.
+/.env
+/.env.*
+!/.env.example
+/secrets/
+/raw/
+/data/
+/output/
+/artifacts/
+/collector/
+/.upstream/
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite-wal
+*.sqlite-shm
+*.parquet
+*credentials*.json
+*token*.json
+*.py[cod]
+__pycache__/
+.venv/
+.pytest_cache/
