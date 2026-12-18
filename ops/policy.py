@@ -8,15 +8,23 @@ import sys
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-BOOLS=("preflight_enabled","day_accepted","bootstrap_approved","mutation_approved","schedule_enabled")
+BOOLS=("preflight_enabled","day_accepted","bootstrap_approved","mutation_approved","schedule_enabled","backfill_enabled")
 def ghwrite(name,value,file):
     if "\n" in value or "\r" in value: raise ValueError("multiline configuration forbidden")
     with open(file,"a",encoding="utf-8") as out: print(f"{name}={value}",file=out)
 def invoke(event,mode,slot):
     p=json.loads(Path(".github/g2b-policy.json").read_text())
-    if set(p)!={"reviewed_implementation","daily_limits","run_budget","preflight_budget",*BOOLS}: raise ValueError("policy schema")
+    if set(p)!={"reviewed_implementation","daily_limits","run_budget","preflight_budget","backfill_until_kst",*BOOLS}: raise ValueError("policy schema")
     if not all(type(p[k])==bool for k in BOOLS): raise ValueError("boolean policy values")
-    if event=="schedule" and not p["schedule_enabled"]: return False
+    if p["backfill_enabled"] and p["schedule_enabled"]: raise ValueError("backfill and routine scheduling mutually exclusive")
+    if p["backfill_enabled"]:
+        if not p["day_accepted"] or not p["mutation_approved"]: raise ValueError("backfill requires audited day and mutation gates")
+        expiry=date.fromisoformat(p["backfill_until_kst"])
+        if datetime.now(ZoneInfo("Asia/Seoul")).date()>expiry:
+            raise ValueError("bounded initial backfill deadline passed; inspect evidence before renewing")
+    if event=="schedule" and not (p["schedule_enabled"] or p["backfill_enabled"]): return False
+    if event=="schedule":
+        ghwrite("G2B_SCHEDULE_MODE","backfill" if p["backfill_enabled"] else "incremental",os.environ["GITHUB_ENV"])
     if event=="push":
         request=json.loads(Path(".github/g2b-read-request.json").read_text())
         today=datetime.now(ZoneInfo("Asia/Seoul")).date()
