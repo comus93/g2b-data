@@ -17,6 +17,7 @@ API = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 TOKEN = "https://oauth2.googleapis.com/token"
 SCOPE = "https://www.googleapis.com/auth/drive.file"
+AUTHORIZED_PARENT_SHA256 = "cb04d5e01388aeda639165d521422ac5e1a7bb10147f2397aea96f85d6a25f99"
 FULL_SCOPE = "https://www.googleapis.com/auth/drive"
 FOLDER_FIELDS = "id,mimeType,trashed,ownedByMe,driveId,shared,permissions(type,role),capabilities(canAddChildren)"
 CHUNK = 8 * 1024 * 1024
@@ -71,10 +72,12 @@ class Drive:
 
     @classmethod
     def from_env(cls, role):
-        return cls.configured_pair()[role]
+        target=cls.configured_pair()[role]
+        target.check_folder()
+        return target
 
     @classmethod
-    def configured_pair(cls, expected_parent_sha256=None):
+    def configured_pair(cls, expected_parent_sha256=AUTHORIZED_PARENT_SHA256):
         live,canary=opaque(os.getenv("G2B_DRIVE_FILE_ID")),opaque(os.getenv("G2B_DRIVE_CANARY_ID"))
         folder=opaque(os.getenv("G2B_DRIVE_FOLDER_ID"))
         if len({live,canary,folder})!=3: raise Problem("production, canary and folder identifiers must differ")
