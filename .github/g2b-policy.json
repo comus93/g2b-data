@@ -1,5 +1,5 @@
 {
-  "reviewed_implementation": "a22e93ba6183a51322671b05cdc3909f4596b283",
+  "reviewed_implementation": "a3c1637b83c75480853b2a1c797c2c0d88f85653",
   "preflight_enabled": true,
   "day_accepted": false,
   "bootstrap_approved": false,
@@ -15,5 +15,6 @@
   "run_budget": 115,
   "preflight_budget": 115,
   "backfill_enabled": false,
-  "backfill_until_kst": null
+  "backfill_until_kst": null,
+  "drive_uat_approved": true
 }

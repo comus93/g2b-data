@@ -1,0 +1,34 @@
+name: G2B authorized one-time private Drive UAT
+on:
+  push:
+    branches: [main]
+    paths: [.github/g2b-drive-uat-request.json]
+permissions:
+  contents: read
+concurrency:
+  group: g2b-single-writer
+  cancel-in-progress: false
+jobs:
+  drive-uat:
+    if: github.repository == 'comus93/g2b-data' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out stable reviewed implementation
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify one-time owner authorization and reviewed release
+        id: gate
+        env:
+          MODE: drive-uat
+        run: python3 -I ops/policy.py
+      - name: Create only reserved private targets and test only synthetic canary
+        if: steps.gate.outputs.run == 'true'
+        env:
+          G2B_DRIVE_OAUTH: ${{ secrets.G2B_DRIVE_OAUTH }}
+          G2B_DRIVE_FOLDER_ID: ${{ secrets.G2B_DRIVE_FOLDER_ID }}
+          G2B_DRIVE_FILE_ID: ${{ secrets.G2B_DRIVE_FILE_ID }}
+          G2B_DRIVE_CANARY_ID: ${{ secrets.G2B_DRIVE_CANARY_ID }}
+        run: python3 -m ops.run drive-uat

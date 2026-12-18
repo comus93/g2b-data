@@ -19,7 +19,7 @@ KST=ZoneInfo("Asia/Seoul")
 START,END="2026-09-19","2026-12-17"
 SERVICES=("bids","awards","contracts","standard","process")
 LIVE=("smoke","day-check")
-MODES=(*LIVE,"bootstrap","canary","backfill","incremental","rollback")
+MODES=(*LIVE,"drive-uat","bootstrap","canary","backfill","incremental","rollback")
 def fail(msg): raise Problem(msg)
 def enabled(name):
     return os.environ.get(name,"")=="true"
@@ -128,8 +128,40 @@ def account(d,path,day,old,actual,base):
     if any(not old[k]<=latest[k]<=actual[k] for k in SERVICES): fail("quota counters inconsistent; reserved balance retained")
     prop(d,"quotaBooked",",".join(str(x+latest[k]-old[k]) for x,k in zip(base,SERVICES)))
 
+# Consent binds this UAT to the separately supplied owner-designated folder.
+# Public code stores its digest, not the actual private folder identifier.
+UAT_PARENT_SHA256 = "cb04d5e01388aeda639165d521422ac5e1a7bb10147f2397aea96f85d6a25f99"
+
+def drive_uat(path):
+    pair=Drive.configured_pair(expected_parent_sha256=UAT_PARENT_SHA256)
+    live,canary=pair["live"],pair["canary"]
+    new_db(path)
+    live.check_folder()
+    live.bootstrap_target(path)
+    # Never mutate even a project-marked preexisting canary on this one-shot path.
+    if canary.bootstrap_target(path) is not None:
+        fail("synthetic canary already exists; one-shot mutation not permitted")
+    canonical,created=live.initialize(path)
+    initial,created_canary=canary.initialize(path)
+    if not created_canary: fail("canary was not created by this invocation")
+    print("Drive verified: private owner-only parent, canonical SQLite %s, canary fresh."
+          % ("created" if created else "verified read-only"),flush=True)
+
+    fixture=path.with_name("canary.db")
+    canary.download(fixture,initial)
+    with sqlite3.connect(fixture) as db:
+        db.execute("CREATE TABLE synthetic_probe(n INTEGER PRIMARY KEY)")
+        db.execute("INSERT INTO synthetic_probe VALUES (1)")
+    canary.check_folder()
+    changed=canary.publish(fixture,initial)
+    print("Canary same-ID update, readback digests and SQLite verified.",flush=True)
+    canary.check_folder()
+    restored=canary.restore(fixture,changed,changed["headRevisionId"])
+    canary.assert_same_snapshot(path,restored)
+    live.assert_same_snapshot(path,canonical)
+    print("Canary exact pinned revision restored; canonical head remained unchanged; no procurement data loaded.",flush=True)
+
 def execute(mode,path,now,slot):
-    from .evidence import print_probe,print_day
     if mode not in MODES: fail("invalid operator mode")
     if (os.getenv("GITHUB_REPOSITORY")!="comus93/g2b-data" or os.getenv("GITHUB_REF")!="refs/heads/main"
             or os.getenv("GITHUB_RUN_ATTEMPT")!="1" or not re.fullmatch(r"[a-f0-9]{40}",os.getenv("GITHUB_SHA",""))
@@ -138,7 +170,14 @@ def execute(mode,path,now,slot):
     event=os.getenv("GITHUB_EVENT_NAME")
     if event=="schedule" and not ((mode=="incremental" and enabled("G2B_SCHEDULE_ENABLED")) or
                                   (mode=="backfill" and enabled("G2B_BACKFILL_ENABLED"))): fail("schedule is not enabled")
-    if event not in ("schedule","workflow_dispatch","push") or (event=="push" and mode not in LIVE): fail("unsupported event")
+    if event not in ("schedule","workflow_dispatch","push") or (event=="push" and mode not in (*LIVE,"drive-uat")): fail("unsupported event")
+    if mode=="drive-uat":
+        if (event!="push" or not enabled("G2B_DRIVE_UAT_APPROVED") or not enabled("G2B_DRIVE_UAT_REQUEST")
+                or any(enabled("G2B_"+k) for k in ("MUTATION_APPROVED","BOOTSTRAP_APPROVED","SCHEDULE_ENABLED","BACKFILL_ENABLED"))
+                or os.getenv("DATA_GO_KR_API_KEY")):
+            fail("one-time storage UAT must have explicit approval and no production/API write gates")
+        drive_uat(path)
+        return
     if mode in LIVE or mode in ("backfill","incremental"):
         if (now.replace(hour=23,minute=59,second=59)-now)<timedelta(minutes=65):
             fail("too close to KST midnight for a bounded quota day")
@@ -147,6 +186,7 @@ def execute(mode,path,now,slot):
         except (ValueError,KeyError): fail("set preflight budget reservation")
         if not 5<=pre<=100000: fail("invalid preflight ceiling")
     if mode in LIVE:
+        from .evidence import print_probe,print_day
         if not enabled("G2B_PREFLIGHT_ENABLED") or event not in ("workflow_dispatch","push"): fail("live preflight not enabled")
         preflight_slots(mode,now)
         n=5 if mode=="smoke" else min(pre,run)
@@ -166,7 +206,7 @@ def execute(mode,path,now,slot):
         if not enabled("G2B_BOOTSTRAP_APPROVED"): fail("explicit create-only bootstrap required")
         new_db(path)
         for role in ("canary","live"): Drive.from_env(role).initialize(path)
-        print("App-created SQLite targets ready; owner must move both into configured private folder.")
+        print("Exact app-created SQLite targets verified in the configured private folder.")
         return
     if mode=="canary":
         canary=Drive.from_env("canary"); cm=canary.meta();canary.check(cm)

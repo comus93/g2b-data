@@ -9,12 +9,14 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 BOOLS=("preflight_enabled","day_accepted","bootstrap_approved","mutation_approved","schedule_enabled","backfill_enabled")
+UAT_REQUEST=".github/g2b-drive-uat-request.json"
 def ghwrite(name,value,file):
     if "\n" in value or "\r" in value: raise ValueError("multiline configuration forbidden")
     with open(file,"a",encoding="utf-8") as out: print(f"{name}={value}",file=out)
 def invoke(event,mode,slot):
     p=json.loads(Path(".github/g2b-policy.json").read_text())
-    if set(p)!={"reviewed_implementation","daily_limits","run_budget","preflight_budget","backfill_until_kst",*BOOLS}: raise ValueError("policy schema")
+    if set(p)-{"drive_uat_approved"}!={"reviewed_implementation","daily_limits","run_budget","preflight_budget","backfill_until_kst",*BOOLS}: raise ValueError("policy schema")
+    if type(p.get("drive_uat_approved",False))!=bool: raise ValueError("Drive UAT gate must be boolean")
     if not all(type(p[k])==bool for k in BOOLS): raise ValueError("boolean policy values")
     if p["backfill_enabled"] and p["schedule_enabled"]: raise ValueError("backfill and routine scheduling mutually exclusive")
     if p["backfill_enabled"]:
@@ -25,7 +27,19 @@ def invoke(event,mode,slot):
     if event=="schedule" and not (p["schedule_enabled"] or p["backfill_enabled"]): return False
     if event=="schedule":
         ghwrite("G2B_SCHEDULE_MODE","backfill" if p["backfill_enabled"] else "incremental",os.environ["GITHUB_ENV"])
-    if event=="push":
+    if mode=="drive-uat":
+        if (event!="push" or os.environ.get("GITHUB_RUN_ATTEMPT")!="1"
+                or not p.get("drive_uat_approved",False)
+                or any(p[k] for k in ("bootstrap_approved","mutation_approved","schedule_enabled","backfill_enabled"))):
+            raise ValueError("Drive UAT requires separate approval with all production mutation gates off")
+        today=datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
+        if json.loads(Path(UAT_REQUEST).read_text())!={"kst_day":today,"action":"drive-uat"}:
+            raise ValueError("invalid or stale Drive UAT request")
+        hits=subprocess.check_output(["git","rev-list","--count","HEAD","--",UAT_REQUEST],text=True).strip()
+        if hits!="1": raise ValueError("Drive UAT request must be its first historical commit")
+        ghwrite("G2B_DRIVE_UAT_APPROVED","true",os.environ["GITHUB_ENV"])
+        ghwrite("G2B_DRIVE_UAT_REQUEST","true",os.environ["GITHUB_ENV"])
+    elif event=="push":
         request=json.loads(Path(".github/g2b-read-request.json").read_text())
         today=datetime.now(ZoneInfo("Asia/Seoul")).date()
         if set(request)-{"kst_day","action","target_day"} or request.get("kst_day")!=today.isoformat() or request.get("action")!="smoke-then-day":
@@ -40,7 +54,7 @@ def invoke(event,mode,slot):
     # Config/requests and Markdown are non-executable; changes to any code, dependency,
     # workflow or other implementation file require explicit fresh review and canary.
     subprocess.run(["git","diff","--quiet",sha,"HEAD","--",".",":(exclude,glob)**/*.md",
-                    ":(exclude,glob)*.md",":(exclude).github/g2b-policy.json",":(exclude).github/g2b-read-request.json"],check=True)
+                    ":(exclude,glob)*.md",":(exclude).github/g2b-policy.json",":(exclude).github/g2b-read-request.json",":(exclude)"+UAT_REQUEST],check=True)
     env=os.environ["GITHUB_ENV"]
     for k in BOOLS: ghwrite("G2B_"+k.upper(),str(p[k]).lower(),env)
     for k in ("run_budget","preflight_budget"):
