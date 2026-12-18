@@ -189,7 +189,7 @@ class Drive:
             raise Problem("private revision journal was not saved")
     def rotate(self,m,owned):
         # Only revisions marked by our own prior successful operation. Never delete arbitrary pins.
-        props=m.get("appProperties",{}); old=[opaque(x) for x in props.get("managedPins","").split(",") if x]
+        props=m.get("appProperties",{}); old=[opaque(props[k]) for k in ("pinOlder","pinNewer") if props.get(k)]
         ledger=list(dict.fromkeys(old+([owned] if owned else [])))
         while len(ledger)>2:
             drop=ledger[0]
@@ -200,7 +200,8 @@ class Drive:
                 if ex.status!=404: raise
             ledger.pop(0)
         self.require_head(m)
-        self.props({"managedPins":",".join(ledger),"pendingGood":"","pendingMD5":"","pendingOwned":""})
+        self.props({"pinOlder":ledger[-2] if len(ledger)>1 else "", "pinNewer":ledger[-1] if ledger else "",
+                    "pendingGood":"","pendingMD5":"","pendingOwned":""})
 
     def postcheck(self,path,prior):
         now=self.meta(); self.check(now)
@@ -249,7 +250,7 @@ class Drive:
         if not expected or current.get("headRevisionId")!=expected:
             raise Problem("restore requires operator-confirmed exact current head revision")
         p=current.get("appProperties",{})
-        rid=opaque(p.get("pendingGood") or p.get("managedPins","").split(",")[-1])
+        rid=opaque(p.get("pendingGood") or p.get("pinNewer"))
         r=self.rev(rid)
         if p.get("pendingGood") and r.get("md5Checksum")!=p.get("pendingMD5"):
             raise Problem("journal checksum no longer matches revision")
