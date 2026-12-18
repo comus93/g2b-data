@@ -36,9 +36,9 @@ def opaque(value):
         raise Problem("invalid or missing configured identifier")
     return value
 
-def dig(path):
+def dig(path,alg="md5"):
     with open(path, "rb") as f:
-        return hashlib.file_digest(f, "md5").hexdigest()
+        return hashlib.file_digest(f, alg).hexdigest()
 
 def sqlite_ok(path):
     path = Path(path)
@@ -182,6 +182,11 @@ class Drive:
             raise Problem("unable to secure previous known-good revision")
         return not already
 
+    def props(self, values):
+        self.request("PATCH",self.base,data={"appProperties":values})
+        check=self.meta(); self.check(check)
+        if any(check.get("appProperties",{}).get(k,"")!=v for k,v in values.items()):
+            raise Problem("private revision journal was not saved")
     def rotate(self,m,owned):
         # Only revisions marked by our own prior successful operation. Never delete arbitrary pins.
         props=m.get("appProperties",{}); old=[opaque(x) for x in props.get("managedPins","").split(",") if x]
@@ -195,24 +200,73 @@ class Drive:
                 if ex.status!=404: raise
             ledger.pop(0)
         self.require_head(m)
-        self.request("PATCH",self.base,data={"appProperties":{"managedPins":",".join(ledger)}})
+        self.props({"managedPins":",".join(ledger),"pendingGood":"","pendingMD5":"","pendingOwned":""})
+
+    def postcheck(self,path,prior):
+        now=self.meta(); self.check(now)
+        if now.get("md5Checksum")!=dig(path) or int(now.get("size",-1))!=os.path.getsize(path) or now.get("headRevisionId")==prior:
+            raise Problem("unexpected new head; prior recovery journal kept")
+        with tempfile.TemporaryDirectory() as tmp:
+            remote=Path(tmp)/"audit.db"; self.download(remote,now)
+            if dig(remote,"sha256")!=dig(path,"sha256"):
+                raise Problem("redownloaded content differs from verified local SQLite")
+        return self.require_head(now)
+
+    def send_once(self,path,original):
+        self.require_head(original)
+        try: self.upload(path)
+        except (Problem,OSError) as ex:
+            # Lost acknowledgement: adopt exactly the independently redownloaded candidate only.
+            try: return self.postcheck(path,original["headRevisionId"])
+            except (Problem,OSError): raise ex
+        return self.postcheck(path,original["headRevisionId"])
 
     def publish(self,path,original):
-        sqlite_ok(path); self.require_head(original)
-        expected=dig(path)
-        if expected==original.get("md5Checksum"): return original
+        sqlite_ok(path); original=self.require_head(original)
+        if original.get("appProperties",{}).get("pendingGood"):
+            raise Problem("unresolved prior publication; explicit recovery required")
+        if dig(path)==original.get("md5Checksum"):
+            with tempfile.TemporaryDirectory() as tmp:
+                copy=Path(tmp)/"equal.db";self.download(copy,original)
+                if dig(copy,"sha256")!=dig(path,"sha256"): raise Problem("same MD5 but distinct candidate")
+            return original
         prior=opaque(original.get("headRevisionId"))
-        ours=self.pin(prior,original.get("md5Checksum"))
+        checksum=original["md5Checksum"]
+        rev=self.rev(prior)
+        if rev.get("md5Checksum")!=checksum: raise Problem("head/revision disagreement")
+        ours=not rev.get("keepForever")
+        # Save prior ID and digest BEFORE pinning/upload. Ambiguous acknowledgements cannot strand
+        # the only known-good recovery target. No automatic overwrite of an unexpected head.
+        self.props({"pendingGood":prior,"pendingMD5":checksum,"pendingOwned":"1" if ours else "0"})
         self.require_head(original)
-        # A lost final response is not a license for a second write. Inspect the authoritative head.
-        try: self.upload(path)
-        except (Problem,OSError) as err:
-            now=self.meta(); self.check(now)
-            if now.get("md5Checksum")!=expected or now.get("headRevisionId")==prior: raise err
-        now=self.meta(); self.check(now)
-        if now.get("md5Checksum")!=expected or int(now.get("size",-1))!=os.path.getsize(path) or now.get("headRevisionId")==prior:
-            raise Problem("unexpected new head; old revision pinned; do not overwrite blindly")
-        with tempfile.TemporaryDirectory() as tmp:
-            self.download(Path(tmp)/"verify.db",now)
+        self.pin(prior,checksum)
+        now=self.send_once(path,original)
         self.rotate(now,prior if ours else None)
         return self.require_head(now)
+
+    def restore(self,path,current,expected):
+        current=self.require_head(current)
+        if not expected or current.get("headRevisionId")!=expected:
+            raise Problem("restore requires operator-confirmed exact current head revision")
+        p=current.get("appProperties",{})
+        rid=opaque(p.get("pendingGood") or p.get("managedPins","").split(",")[-1])
+        r=self.rev(rid)
+        if p.get("pendingGood") and r.get("md5Checksum")!=p.get("pendingMD5"):
+            raise Problem("journal checksum no longer matches revision")
+        if not r.get("keepForever"):
+            if rid!=expected or not p.get("pendingGood"): raise Problem("recovery target is not pinned")
+            self.pin(rid,p["pendingMD5"])
+        self.download(path,current,rid=rid)
+        if not p.get("pendingGood"):
+            self.props({"pendingGood":rid,"pendingMD5":r["md5Checksum"],"pendingOwned":"0"})
+        self.require_head(current)
+        if rid==expected:
+            with tempfile.TemporaryDirectory() as tmp:
+                cp=Path(tmp)/"current.db";self.download(cp,current)
+                if dig(cp,"sha256")!=dig(path,"sha256"): raise Problem("unchanged head failed verification")
+            out=current
+        else:
+            # Crucially, current body can be corrupt. Do not pin it as good or run integrity on it.
+            out=self.send_once(path,current)
+        self.rotate(out,rid if p.get("pendingOwned")=="1" else None)
+        return self.require_head(out)
