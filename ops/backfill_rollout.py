@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request
 from .drive import Drive, NoRedirect, Problem, dig, new_db, sqlite_ok, build_opener
-from .run import END, KST, SERVICES, START, account, counts, enabled, fail, reserve
+from .run import END, KST, SERVICES, START, account, counts, counters, enabled, fail, reserve
 
 ABS_BYTES=512*1024*1024
 GROWTH_BYTES=64*1024*1024
@@ -30,12 +30,33 @@ STATES={"completed","queued","in_progress","requested","waiting","pending"}
 ROLLOUT=("backfill-readiness","first-backfill")
 SUMMARY_KEYS=("dates_planned","dates_complete","streams_planned","streams_complete",
               "streams_pending","remaining_pages_lower_bound","streams_unknown_pages",
-              "process_planned","process_complete","process_pending")
+              "process_planned","process_complete","process_pending","received_pages","received_rows","process_pages")
 
 def parsed_utc(text):
     value=datetime.fromisoformat(text)
     if value.tzinfo is None: fail("GitHub run history timestamp is not absolute")
     return value.astimezone(timezone.utc)
+
+def source_evidence(*, opener=None):
+    source=os.getenv("G2B_SOURCE_PREFLIGHT_RUN_ID","")
+    token=os.getenv("GH_ACTIONS_READ_TOKEN")
+    if not re.fullmatch(r"[0-9]{1,16}",source) or not token:
+        fail("exact source validation run proof unavailable")
+    req=Request("https://api.github.com/repos/comus93/g2b-data/actions/runs/"+source,
+                headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json"})
+    try:
+        with (opener or build_opener(NoRedirect())).open(req,timeout=25) as r:
+            body=r.read(1024*1024+1)
+        if len(body)>1024*1024: fail("source run proof exceeds safe receipt limit")
+        doc=json.loads(body)
+        if not (doc["id"]==int(source) and doc["event"]=="push" and doc["head_branch"]=="main"
+                and doc["name"]=="G2B private collector operations" and doc["display_title"]=="G2B ops smoke-day"
+                and doc["status"]=="completed" and doc["conclusion"]=="success"
+                and parsed_utc(doc["run_started_at"]).astimezone(KST).date().isoformat()==os.environ["G2B_SOURCE_PREFLIGHT_KST_DAY"]):
+            fail("approved source run does not match actual whole-day acceptance record")
+    except (HTTPError,OSError,ValueError,KeyError,TypeError):
+        fail("could not confirm the exact completed source validation run")
+    print("Exact independently accepted whole-day Actions run verified.",flush=True)
 
 def no_overlap(now, *, opener=None):
     mid=datetime.combine(now.date(),time.min,KST).astimezone(timezone.utc)
@@ -199,6 +220,13 @@ def bounded_initial(path,now):
     tries=result.get("attempted_calls")
     if type(tries) is int and 0<=tries<=CALL_BUDGET:
         print(json.dumps({"actual_billed_as_attempt":tries},sort_keys=True),flush=True)
+    after=counters(path,day)
+    used={k:after[k]-old[k] for k in SERVICES}
+    if any(x<0 for x in used.values()) or sum(used.values())!=tries:
+        fail("reported attempts do not match durable service ledger")
+    typed=result.get("reason")
+    reasons=("max_reached","run_growth_limit","run_time_limit","volatile_page_reset","run_budget_exhausted","daily_budget_exhausted")
+    print(json.dumps({"service_attempts":used,"pause_reason":typed if typed in reasons else None},sort_keys=True),flush=True)
     if status not in (0,75): fail("initial slice failed; valid Drive data not updated and conservative attempt reserve retained")
     if type(tries) is not int or not 0<tries<=n: fail("missing or invalid attempt count; refusing to publish")
     if path.stat().st_size>ABS_BYTES or path.stat().st_size-seed.stat().st_size>GROWTH_BYTES:
@@ -207,15 +235,18 @@ def bounded_initial(path,now):
     verify,check=command(path,["verify"]+(["--start",START,"--end",END] if full else []))
     if verify!=0: fail("checkpoint logical validation failed")
     sqlite_ok(path)
-    stats,receipt=command(path,["stats","--start",START,"--end",END])
+    stats,receipt=command(path,["stats","--start",START,"--end",END,"--progress"])
     summary=accepted_counts(receipt.get("backfill_summary"))
-    if stats!=0 or not summary: fail("backfill coverage evidence is incomplete")
+    if stats!=0 or summary.get("dates_planned")!=90 or summary.get("streams_planned")!=26*90:
+        fail("backfill 90-day / 2340-stream plan evidence is not complete")
+    if summary.get("received_pages",0)+summary.get("process_pages",0)<=0:
+        fail("no verified page/cursor progress; do not publish a zero-progress checkpoint")
     if perf_counter()-st>SYNC_DEADLINE_SECONDS or datetime.now(KST).date().isoformat()!=day:
         fail("no remaining safe sync window; prior Drive data unchanged")
     d.check_folder()
     t=perf_counter()
     d.require_head(m)
-    if dig(path)==m["md5Checksum"] or not any(counts(path).values()):
+    if dig(path)==m["md5Checksum"]:
         fail("no verifiable progress to publish")
     d.props({"backfillPhase":"checkpoint_incomplete","baselineReady":"false"})
     published=d.publish(path,m)
@@ -232,6 +263,7 @@ def main():
     mode=sys.argv[1]
     now=datetime.now(KST)
     main_gate(mode,now)
+    source_evidence()
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as temp:
         path=Path(temp)/"g2b.db"
