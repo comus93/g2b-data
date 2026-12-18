@@ -214,14 +214,16 @@ def run(root,state,lock,p,limits,pr):
     else:
         dayseal=state/DAY_SEAL
         lcheck(dayseal,"file")
-        if p["reviewed_day_sha"]!=sha256(dayseal):deny("independent representative-day approval missing or wrong")
-        d=json_file(dayseal)
+        if p["reviewed_day_sha"] is None:deny("independent representative-day approval missing")
+        d=json_file(dayseal,expected_sha=p["reviewed_day_sha"])
         if d.get("date")!=DAY or not completion(d.get("proof",{}),1):
             deny("representative-day receipt does not match full source/raw coverage")
         prove(cmd,pr,root,p,lock,["--date",DAY],1)
         pil=state/PILOT_SEAL
         if pil.exists():
-            if p["reviewed_pilot_sha"]!=sha256(pil):deny("expanded cap needs reviewed measurable pilot results")
+            if p["reviewed_pilot_sha"] is None:deny("expanded cap needs reviewed measurable pilot results")
+            prior_pilot=json_file(pil,expected_sha=p["reviewed_pilot_sha"])
+            if (prior_pilot.get("start"),prior_pilot.get("end"))!=(START,END):deny("pilot receipt does not match the exact local range")
         elif p["run_budget"]>40:
             deny("initial two-month calibration slice cannot exceed 40 admitted requests")
         a,x=run_core(cmd(pr,["stats","--root",str(root),*date_args]),pr[0],root,p,lock)
@@ -273,14 +275,14 @@ def main():
     parser.add_argument("--plan-sha256",required=True)
     a=parser.parse_args()
     root=supervised_root()
+    lowered_priority()
     plan=Path(a.plan)
     if plan.parent!=root/"state"/"plans" or not re.fullmatch("[a-zA-Z0-9_-]+[.]json",plan.name):
         deny("approved plan must be in the exact native-protected plans directory")
     os.umask(0o077)
     with writer(root) as (state,lock):
-        lcheck(plan,"file")
-        if a.plan_sha256!=sha256(plan):deny("native-reviewed plan digest mismatch")
-        p=json_file(plan)
+        if not re.fullmatch("[0-9a-f]{64}",a.plan_sha256):deny("exact native-reviewed plan digest required")
+        p=json_file(plan,expected_sha=a.plan_sha256)
         limits=args_from_plan(p,datetime.now(KST))
         if plan.stem!=p["request"]:deny("approved plan filename and unique request differ")
         pr=released_paths(p["release_sha"])
