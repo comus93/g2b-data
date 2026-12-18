@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -49,9 +50,10 @@ def core(args,path,*,limits=None):
     env["PYTHONDONTWRITEBYTECODE"]="1"
     cmd=[sys.executable,"-m","g2b",args[0],"--db",str(path),*args[1:]]
     # Child output may contain private records or upstream errors; not public CI output.
+    started=perf_counter()
     result=subprocess.run(cmd,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                           stdin=subprocess.DEVNULL,timeout=3300,check=False)
-    print("collector mode=%s exit=%d" % (args[0],result.returncode),flush=True)
+    print("collector mode=%s exit=%d wall_ms=%d" % (args[0],result.returncode,round((perf_counter()-started)*1000)),flush=True)
     return result.returncode
 
 def verify(path,full=False):
