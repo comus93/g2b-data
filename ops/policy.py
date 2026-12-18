@@ -12,7 +12,7 @@ BOOLS=("preflight_enabled","day_accepted","bootstrap_approved","mutation_approve
 UAT_REQUEST=".github/g2b-drive-uat-request.json"
 ROLLOUT={"backfill-readiness":".github/g2b-backfill-readiness-request.json",
          "first-backfill":".github/g2b-first-backfill-request.json"}
-ROLLOUT_KEYS={"backfill_readiness_approved","first_backfill_approved","source_preflight_kst_day","source_preflight_run_id"}
+ROLLOUT_KEYS={"backfill_readiness_approved","first_backfill_approved","source_preflight_kst_day","source_preflight_run_id","source_day_receipt"}
 def utc_today():
     return datetime.now(ZoneInfo("Asia/Seoul")).date()
 def ghwrite(name,value,file):
@@ -49,9 +49,20 @@ def invoke(event,mode,slot):
         today=utc_today()
         approved_day=date.fromisoformat(p["source_preflight_kst_day"])
         source_run=p["source_preflight_run_id"]
-        if type(source_run) is not int or not 0<source_run<10**16: raise ValueError("independent source run reference missing")
-        if approved_day>today or (mode=="first-backfill" and approved_day>=today):
-            raise ValueError("initial collection cannot be on a read-only preflight KST date")
+        sealed=p["source_day_receipt"]
+        if source_run!=50224947229 or approved_day.isoformat()!="2026-12-18" or approved_day>today:
+            raise ValueError("only the independently confirmed r05 5/5 source run is eligible")
+        if (type(sealed) is not dict or set(sealed)!={"source_day","run_id","head_sha","attempts"}
+                or sealed["source_day"]!="2026-12-17" or type(sealed["run_id"]) is not int
+                or not 0<sealed["run_id"]<10**16 or sealed["run_id"] in (50193701184,50224947229)
+                or not re.fullmatch("[a-f0-9]{40}",str(sealed["head_sha"]))):
+            raise ValueError("missing independently verified exact r06 day receipt")
+        attempts=sealed["attempts"]
+        pri={"bids":4,"awards":2,"contracts":2,"standard":2,"process":1}
+        if (type(attempts) is not dict or set(attempts)!=set(pri)
+                or any(type(attempts[k]) is not int or not 0<=attempts[k]<=500-pri[k] for k in pri)
+                or not 26<=sum(attempts.values())<=500):
+            raise ValueError("invalid verified r06 per-service admissions")
         name=ROLLOUT[mode]
         req=json.loads(Path(name).read_text())
         if req!={"kst_day":today.isoformat(),"action":mode}:
@@ -62,6 +73,7 @@ def invoke(event,mode,slot):
         ghwrite("G2B_ROLLOUT_REQUEST_KST_DAY",today.isoformat(),os.environ["GITHUB_ENV"])
         ghwrite("G2B_SOURCE_PREFLIGHT_KST_DAY",approved_day.isoformat(),os.environ["GITHUB_ENV"])
         ghwrite("G2B_SOURCE_PREFLIGHT_RUN_ID",str(source_run),os.environ["GITHUB_ENV"])
+        ghwrite("G2B_SOURCE_DAY_RECEIPT_JSON",json.dumps(sealed,separators=(",",":")),os.environ["GITHUB_ENV"])
     elif mode=="drive-uat":
         if (event!="push" or os.environ.get("GITHUB_RUN_ATTEMPT")!="1"
                 or not p.get("drive_uat_approved",False)
