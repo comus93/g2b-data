@@ -4,6 +4,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from .wire import SourceError, val, bizno
+from .streams import STREAMS, dates
 
 def utc():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
@@ -40,12 +41,14 @@ CREATE TABLE IF NOT EXISTS awards(
  notice_no TEXT NOT NULL, ordinal TEXT, lot TEXT, rebid TEXT, title TEXT,
  supplier TEXT, biz_no TEXT, amount TEXT, final_date TEXT, actual_open TEXT, demand_agency TEXT);
 CREATE INDEX IF NOT EXISTS awards_key ON awards(notice_no,ordinal);
+CREATE INDEX IF NOT EXISTS award_final_day ON awards(business,substr(final_date,1,10),notice_no,ordinal);
 CREATE TABLE IF NOT EXISTS contracts(
  src INTEGER PRIMARY KEY REFERENCES source_records, business TEXT NOT NULL,
  unified_no TEXT NOT NULL, confirmed_no TEXT, ordinal TEXT, notice_no TEXT, title TEXT,
  buyer TEXT, demand_agencies_json TEXT, item_name TEXT, amount TEXT, total_amount TEXT,
  amount_currency TEXT, total_currency TEXT, signing_date TEXT, period TEXT);
 CREATE INDEX IF NOT EXISTS contracts_key ON contracts(unified_no);
+CREATE INDEX IF NOT EXISTS contract_notice ON contracts(notice_no) WHERE notice_no<>'';
 CREATE TABLE IF NOT EXISTS contract_parties(
  src INTEGER NOT NULL REFERENCES source_records, seq INTEGER NOT NULL, business TEXT NOT NULL,
  unified_no TEXT NOT NULL, name TEXT, biz_no TEXT, role TEXT, PRIMARY KEY(src,seq));
@@ -61,10 +64,14 @@ CREATE TABLE IF NOT EXISTS process_queue(
  id INTEGER PRIMARY KEY,business TEXT NOT NULL,notice_no TEXT NOT NULL,ordinal TEXT NOT NULL,
  reason TEXT NOT NULL,day TEXT NOT NULL,next_page INTEGER NOT NULL DEFAULT 1, expected INTEGER,
  observed INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending',last_error TEXT,
+ restart_kst_day TEXT,
  UNIQUE(business,notice_no,ordinal,reason,day));
 CREATE TABLE IF NOT EXISTS process_members(
  job INTEGER NOT NULL REFERENCES process_queue, fp TEXT NOT NULL, PRIMARY KEY(job,fp));
 CREATE INDEX IF NOT EXISTS process_needs ON process_queue(status,day);
+CREATE INDEX IF NOT EXISTS process_candidates ON process_queue(day,business,reason);
+CREATE TABLE IF NOT EXISTS baseline_process_plan(
+ day TEXT PRIMARY KEY, evaluated_utc TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS standards(
  src INTEGER PRIMARY KEY REFERENCES source_records, stream_kind TEXT NOT NULL, business TEXT,
  notice_no TEXT, ordinal TEXT, unified_no TEXT, title TEXT, supplier TEXT, biz_no TEXT,
@@ -74,8 +81,10 @@ CREATE TABLE IF NOT EXISTS collection_state(
  id INTEGER PRIMARY KEY, cycle TEXT NOT NULL, day TEXT NOT NULL, stream TEXT NOT NULL,
  next_page INTEGER NOT NULL DEFAULT 1, expected INTEGER, observed INTEGER NOT NULL DEFAULT 0,
  status TEXT NOT NULL DEFAULT 'pending', reason TEXT, restarts INTEGER NOT NULL DEFAULT 0,
+ restart_kst_day TEXT,
  UNIQUE(cycle,day,stream));
 CREATE INDEX IF NOT EXISTS pending_state ON collection_state(status,day,id);
+CREATE INDEX IF NOT EXISTS pending_stream_day ON collection_state(day,id) WHERE status<>'done';
 CREATE TABLE IF NOT EXISTS page_receipts(
  task INTEGER NOT NULL REFERENCES collection_state, page INTEGER NOT NULL, count INTEGER NOT NULL,
  reported_total INTEGER NOT NULL, fingerprint TEXT, observed_utc TEXT NOT NULL,
@@ -115,23 +124,46 @@ CREATE VIEW IF NOT EXISTS reconciliation AS
 DATA_TABLES = ("bids","awards","contracts","contract_parties","contract_history",
                "procurement_process","process_queue","standards","source_records","collection_state","collection_runs")
 
-def connect(path):
+def connect(path,guard=None):
     c = sqlite3.connect(path)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
-    c.execute("PRAGMA busy_timeout=5000")
-    v=c.execute("PRAGMA user_version").fetchone()[0]
-    if v not in (0, 1, 2, 3, 4):
-        raise SourceError("unknown_schema_version")
-    if c.execute("PRAGMA user_version").fetchone()[0] == 0:
-        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+    try:
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON")
+        c.execute("PRAGMA busy_timeout=5000")
+        if guard is not None:
+            guard.bind(c)
+        v=c.execute("PRAGMA user_version").fetchone()[0]
+        if v not in (0, 1, 2, 3, 4, 5):
+            raise SourceError("unknown_schema_version")
+        if v==0 and c.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
             raise SourceError("not_g2b_database")
-        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=4; COMMIT;")
-    elif v in (1,2,3):
-        # New structures are additive. Do not invent transitions/quality metrics
-        # for pages checked before the migration.
-        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=4; COMMIT;")
-    return c
+        if v<5:
+            # The only altered fields are pending-window metadata; no original
+            # procurement record or prior receipt is retroactively fabricated.
+            # Add before SCHEMA, because the old tables might already exist.
+            changes=[]
+            for t in ("process_queue","collection_state"):
+                columns={row[1] for row in c.execute("PRAGMA table_info("+t+")")}
+                if columns and "restart_kst_day" not in columns:
+                    changes.append("ALTER TABLE "+t+" ADD COLUMN restart_kst_day TEXT;\n")
+            # Earlier incomplete cursors used projected content hashes for
+            # page membership. Start those cursors over, without deleting any
+            # observations, rather than compare incompatible membership keys.
+            reset="""DELETE FROM page_members WHERE task IN
+                  (SELECT id FROM collection_state WHERE status<>'done' AND next_page>1);
+              DELETE FROM page_receipts WHERE task IN
+                  (SELECT id FROM collection_state WHERE status<>'done' AND next_page>1);
+              UPDATE collection_state SET expected=NULL,observed=0,next_page=1,reason='legacy_cursor_requires_recheck'
+                  WHERE status<>'done' AND next_page>1;
+              DELETE FROM process_members WHERE job IN
+                  (SELECT id FROM process_queue WHERE status<>'done' AND next_page>1);
+              UPDATE process_queue SET expected=NULL,observed=0,next_page=1,last_error='legacy_cursor_requires_recheck'
+                  WHERE status<>'done' AND next_page>1;""" if v else ""
+            c.executescript("BEGIN;\n"+"".join(changes)+SCHEMA+"\n"+reset+"\nPRAGMA user_version=5; COMMIT;")
+        return c
+    except BaseException:
+        c.close()
+        raise
 
 def ident(stream, row):
     n = val(row, "bidNtceNo", "ntceNo")
@@ -212,13 +244,25 @@ def observe(c, s, row, stamp):
 def verify(c):
     if c.execute("PRAGMA integrity_check").fetchall()[0][0] != "ok" or c.execute("PRAGMA foreign_key_check").fetchone():
         raise SourceError("sqlite_integrity_failure")
-    bad=c.execute("""SELECT 1 FROM collection_state s WHERE
-        (s.status='done' AND (s.expected IS NULL OR s.expected<>s.observed))
-        OR s.observed<>(SELECT coalesce(sum(count),0) FROM page_receipts r WHERE r.task=s.id)
-        OR s.next_page<>(1+(SELECT count(*) FROM page_receipts r WHERE r.task=s.id))
+    bad=c.execute("""SELECT 1 FROM collection_state s LEFT JOIN (
+        SELECT task,count(*) AS pages,sum(count) AS rows,min(page) AS first,max(page) AS last,
+               min(reported_total) AS mn,max(reported_total) AS mx,sum(count<>(min(100,max(0,reported_total-(page-1)*100)))) AS invalid
+        FROM page_receipts GROUP BY task) r ON r.task=s.id
+        WHERE s.status NOT IN ('done','pending','blocked')
+           OR (s.status='done' AND (s.expected IS NULL OR s.expected<>s.observed))
+           OR (s.status<>'done' AND s.expected IS NOT NULL AND s.observed>=s.expected)
+           OR (r.pages IS NULL AND (s.next_page<>1 OR s.expected IS NOT NULL OR s.observed<>0))
+           OR (r.pages IS NOT NULL AND (s.expected IS NULL OR r.mn<>s.expected OR r.mx<>s.expected
+                 OR r.first<>1 OR r.last<>r.pages OR r.invalid<>0))
+           OR s.observed<>coalesce(r.rows,0) OR s.next_page<>1+coalesce(r.pages,0)
         LIMIT 1""").fetchone()
-    if bad or c.execute("""SELECT 1 FROM process_queue WHERE status='done' AND (expected IS NULL OR observed<>expected)
-          UNION ALL SELECT 1 FROM call_shards WHERE attempts>20 OR attempts>last_page-first_page+1 LIMIT 1""").fetchone():
+    pbad=c.execute("""SELECT 1 FROM process_queue WHERE status NOT IN ('done','pending','blocked')
+          OR (expected IS NULL AND (status='done' OR observed<>0 OR next_page<>1))
+          OR (expected IS NOT NULL AND ((status='done' AND (observed<>expected
+                  OR next_page<>1+max(1,(expected+99)/100)))
+              OR (status<>'done' AND (observed>=expected OR observed<>(next_page-1)*100))))
+          UNION ALL SELECT 1 FROM call_shards WHERE attempts>20 OR attempts>last_page-first_page+1 LIMIT 1""").fetchone()
+    if bad or pbad:
         raise SourceError("checkpoint_invariant_failure")
 
 def stats(c,day=None):
@@ -275,3 +319,62 @@ def measures(s,rows,hashes):
         m["rows_with_demand_agency"]+=int(bool(val(r,"dminsttNm","dmndInsttNm") or r.get("g2bDemandAgencies")))
         m["rows_with_multiple_parties"]+=int(len(ps)>1)
     return m
+
+
+def backfill_summary(c,start,end,detail=False):
+    """Fixed-metadata coverage only, never filenames, source rows or identifiers.
+
+    Known pages are computed only for the latest stable receipts. One request
+    per unseen/invalidation-reset stream is a lower bound, not a size estimate.
+    """
+    ds=tuple(dates(start,end))
+    tables={row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    def rows(table,sql,args):
+        return c.execute(sql,args) if table in tables else ()
+    axes=("streams_planned","streams_complete","streams_pending","streams_blocked",
+          "streams_missing","known_remaining_pages","remaining_pages_lower_bound",
+          "streams_unknown_pages","received_rows","received_pages")
+    out=dict.fromkeys(axes,0)
+    byday={day:dict.fromkeys(axes,0) for day in ds}
+    bystream={s:dict.fromkeys(axes,0) for s in STREAMS}
+    states={(day,key):(status,total,observed,page) for day,key,status,total,observed,page in rows(
+        "collection_state","""SELECT day,stream,status,expected,observed,next_page FROM collection_state
+            WHERE cycle='baseline' AND day BETWEEN ? AND ?""",(start,end)) if key in STREAMS}
+    pplan={r[0] for r in rows("baseline_process_plan",
+           "SELECT day FROM baseline_process_plan WHERE day BETWEEN ? AND ?",(start,end))}
+    still_process=set()
+    pcounts=dict.fromkeys(("process_planned","process_complete","process_pending",
+          "process_known_remaining_pages","process_unknown_pages","process_rows","process_pages"),0)
+    for day,status,total,observed,page in rows("process_queue","""SELECT day,status,expected,observed,next_page
+                FROM process_queue WHERE day BETWEEN ? AND ?""",(start,end)):
+        pcounts["process_planned"]+=1
+        pcounts["process_complete"]+=int(status=="done")
+        pcounts["process_pending"]+=int(status!="done")
+        pcounts["process_rows"]+=observed
+        pcounts["process_pages"]+=page-1
+        if status!="done":
+            still_process.add(day)
+            if total is None: pcounts["process_unknown_pages"]+=1
+            else: pcounts["process_known_remaining_pages"]+=max(0,max(1,(total+99)//100)-(page-1))
+    for day in ds:
+        for key in STREAMS:
+            status,total,observed,page=states.get((day,key),("missing",None,0,1))
+            known=0 if total is None or status=="done" else max(0,max(1,(total+99)//100)-(page-1))
+            unknown=int(status!="done" and total is None)
+            block={"streams_planned":1,"streams_complete":int(status=="done"),
+                   "streams_pending":int(status!="done"),
+                   "streams_blocked":int(status=="blocked"),"streams_missing":int(status=="missing"),
+                   "known_remaining_pages":known,"remaining_pages_lower_bound":known+unknown,
+                   "streams_unknown_pages":unknown,"received_rows":observed,"received_pages":page-1}
+            for k,n in block.items():
+                out[k]+=n;byday[day][k]+=n;bystream[key][k]+=n
+    primary_done={day for day, q in byday.items() if q["streams_complete"]==len(STREAMS)}
+    complete=(primary_done & pplan)-still_process
+    out.update(pcounts,dates_planned=len(ds),dates_complete=len(complete),dates_primary_complete=len(primary_done),
+           dates_process_evaluated=len(pplan),next_date=next((day for day in ds if day not in complete),None))
+    # Alias for callers requiring a specifically named count of committed raw receipts.
+    out["verified_pages"]=out["received_pages"]
+    if detail:
+        out["by_day"]=[dict(v,day=d,process_evaluated=d in pplan,data_complete=d in complete) for d,v in byday.items()]
+        out["by_stream"]=[dict(v,service=STREAMS[s].service,stream=s) for s,v in bystream.items()]
+    return out

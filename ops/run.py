@@ -87,6 +87,13 @@ def preflight_slots(mode,now):
     repo=os.environ.get("GITHUB_REPOSITORY",""); run=os.environ.get("GITHUB_RUN_ID","")
     if repo!="comus93/g2b-data" or not run.isdigit(): fail("official repo Actions context required")
     day=now.date(); start=datetime.combine(day,datetime.min.time(),KST).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    first=Path(".github/g2b-first-backfill-request.json")
+    if first.exists():
+        issued=json.loads(first.read_text())
+        if type(issued) is not dict or issued.get("action")!="first-backfill":
+            fail("cannot verify first backfill preflight exclusion")
+        if date.fromisoformat(issued["kst_day"])>=day:
+            fail("an initial backfill was requested in this KST quota day; no API preflight")
     url=f"https://api.github.com/repos/{repo}/actions/workflows/g2b-ops.yml/runs?"+urlencode({"created":">="+start,"per_page":100})
     req=Request(url,headers={"Authorization":"Bearer "+os.environ["GH_ACTIONS_READ_TOKEN"],"Accept":"application/vnd.github+json"})
     try:
