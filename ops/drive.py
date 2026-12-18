@@ -2,6 +2,7 @@
 No token, IDs, URLs, raw responses or DB content may be printed. Standard library only.
 """
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -73,7 +74,13 @@ class Drive:
         return cls.configured_pair()[role]
 
     @classmethod
-    def configured_pair(cls):
+    def configured_pair(cls, expected_parent_sha256=None):
+        live,canary=opaque(os.getenv("G2B_DRIVE_FILE_ID")),opaque(os.getenv("G2B_DRIVE_CANARY_ID"))
+        folder=opaque(os.getenv("G2B_DRIVE_FOLDER_ID"))
+        if len({live,canary,folder})!=3: raise Problem("production, canary and folder identifiers must differ")
+        if expected_parent_sha256 is not None and not hmac.compare_digest(
+                hashlib.sha256(folder.encode("ascii")).hexdigest(),expected_parent_sha256):
+            raise Problem("configured parent is not the exact owner-authorized UAT folder")
         try:
             v=json.loads(os.environ["G2B_DRIVE_OAUTH"])
             data=urlencode({k:v[k] for k in ("client_id","client_secret","refresh_token")} |
@@ -94,9 +101,6 @@ class Drive:
         except (URLError, OSError, ValueError): raise Problem("OAuth refresh unavailable") from None
         if set(auth.get("scope","").split()) not in ({SCOPE},{FULL_SCOPE}) or not auth.get("access_token"):
             raise Problem("OAuth grant must explicitly be only drive.file or drive")
-        live,canary=opaque(os.getenv("G2B_DRIVE_FILE_ID")),opaque(os.getenv("G2B_DRIVE_CANARY_ID"))
-        folder=opaque(os.getenv("G2B_DRIVE_FOLDER_ID"))
-        if len({live,canary,folder})!=3: raise Problem("production, canary and folder identifiers must differ")
         return {r:cls(auth["access_token"],i,folder,r) for r,i in (("live",live),("canary",canary))}
 
     def request(self, method, url, *, data=None, params=None, headers=None, stream=None):
