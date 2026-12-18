@@ -23,13 +23,20 @@
 
 빈 페이지 하나로 끝난다고 해도 최소 2,340호출이다(공고 360, 최종낙찰 360, 계약/변경/삭제 1,080, 개방표준 540). 40이 항상 소진돼도 적어도 59번 걸리므로 이를 마감 예상으로 제시하지 않는다. 첫 평일 원천 총수 및 실제 DB 증가량을 확보한 뒤 `Σ max(1, ceil(원천 건수 / 100))`에 조건부 조회·대사·재시도분을 붙인다. 평일 한 날을 90일과 동일시하지 않고 주말/공휴일을 구분한다. 배치당 바이트와 지연을 보고 기존 한도 내에서 후속 배치 크기를 결정한다. 운영 기준을 넘을 경우 무료 환경에서 처리량을 조정하며, 새 요금제나 새로운 키를 사용하지 않는다.
 
-## 발행 방식
+## 발행 방식과 인계
 
 두 요청 모두 main의 검토 해시 및 이전 source run에 묶이며, 분리된 GitHub Actions job과 같은 쓰기 잠금을 사용한다.
 
 - 첫째, 실제 승인된 읽기 실행 ID와 KST 날짜를 정책에 고정한 다음 `.github/g2b-backfill-readiness-request.json`의 당일 승인으로 **릴리스용 canary**만 실행한다. 조달 API 키는 이 경로에 전달하지 않는다.
 - 둘째, 다른 KST 할당일에서 그날 인증 사전검증 없음을 Actions 기록으로 대사한 뒤 `.github/g2b-first-backfill-request.json`의 당일 승인으로 **첫 제한 배치**만 실행한다. 이 요청을 고치거나 rerun으로 같은 작업을 반복하지 않는다. 검증 전 기본 정책에서는 두 요청이 모두 잠겨 있다.
 - 이후 배치는 첫 결과로 실측 예산·DB 증가·안전한 다음 한도를 정한 뒤 진행한다. 정기 증분 수집과 초기 적재 완료는 이 최초 실행의 이름/성공 상태와 별개다.
+
+**운영자 인계:** 12월 19일 읽기 검증 전에는 기존 main 버전·설정·요청 경로를 바꾸지 않는다. 통과한 경우에만 독립 검증 아래 다음 순서를 따른다.
+
+1. 실제 `smoke-day` 실행의 SHA·run ID·KST 실행일을 보고서에 보존하고, 정확히 승인한 r04 구현 SHA와 CI를 명시한다. r04를 병합할 때 검토 SHA를 main의 조상으로 유지하며, 프로덕션 정책·허용된 날짜 파일·Markdown 외 실행 코드 drift가 없어야 한다.
+2. `source_preflight_run_id`와 `source_preflight_kst_day`를 실제 승인된 성공 실행과 일치시킨다. `day_accepted=true`, `preflight_enabled=false`, `backfill_readiness_approved=true`; `first_backfill_approved`, `mutation_approved`, `bootstrap_approved`, `drive_uat_approved`, `backfill_enabled`, `schedule_enabled`는 모두 false. 실제 KST 날짜 JSON `{"kst_day":"YYYY-MM-DD","action":"backfill-readiness"}` 요청을 최초 한 번 커밋한다. 정식 canary·원본 head/바이트 재검증·정확한 릴리스 메타데이터 성공을 확인한다.
+3. 그 다음 허용된 KST 날짜에 `backfill_readiness_approved=false`, `first_backfill_approved=true`로 바꾸고 다른 생산 게이트는 그대로 false. 기존 source run, code pin, 시간 경계, 같은 날짜 원천 시험 없음, 정책·쓰기 잠금·Drive head가 일치할 때만 `{"kst_day":"YYYY-MM-DD","action":"first-backfill"}` 요청을 최초 한 번 커밋한다. 실패하거나 이미 동일한 요청이 있으면 기존 실행만 확인한다. 오류 원인이 확인되지 않은 날짜/파일에 대한 반복 발행은 막는다.
+4. 첫 결과 후 `first_backfill_approved`를 false로 되돌리고, 실제 집계와 다음 안전 배치 규모를 보고한다. 90일 및 전환 전 공백까지 검증하기 전 반복 스케줄이나 과금 경로를 열지 않는다. 선행 읽기가 실패/부분이면 적재 권한을 열지 않고 성공·미완료 단계와 다음 안전 검증만 기록한다.
 
 ## 완료 기준
 
