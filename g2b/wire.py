@@ -49,6 +49,7 @@ def packed(value):
 def parties(raw):
     out = []
     for p in packed(raw):
+        candidate = ""
         if isinstance(p, dict):
             name = val(p, "corpNm", "companyNm", "rprsntCorpNm")
             number = bizno(val(p, "corpBizrno", "bizno", "bizrno", "rprsntCorpBizrno", "bizRegNo"))
@@ -57,13 +58,15 @@ def parties(raw):
             if len(p) < 4 or not p[0].isdigit():
                 raise SourceError("unknown_corp_layout")
             role, name = p[1], p[3]
-            # Registration field belongs to the final documented company block,
-            # never the CEO/contact fields. If absent/ambiguous, retain the name
-            # and record a null ID, rather than re-identify by guesswork.
-            number = bizno(p[-1]) if len(p) >= 8 else ""
+            # Current packed format's tail may contain a registration number,
+            # but the publisher's rendered docs do not establish the index.
+            # A shaped value is only a candidate, never a proven supplier ID.
+            number = ""
+            candidate = bizno(p[7]) if len(p) == 8 else ""
         if not name and not number:
             raise SourceError("missing_corp_identity")
-        out.append({"name": name, "number": number, "role": role})
+        out.append({"name": name, "number": number, "role": role,
+                    "number_candidate_unverified": candidate})
     return out
 
 def agencies(raw):

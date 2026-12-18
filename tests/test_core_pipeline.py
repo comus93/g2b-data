@@ -77,7 +77,8 @@ class Core(unittest.TestCase):
         self.assertNotIn("DO_NOT_KEEP",json.dumps(p))
         self.assertEqual(p["g2bDemandAgencies"][0]["code"],"SYN0")
         with self.c: observe(self.c,stream("contract"),p,"2026-12-18")
-        self.assertEqual(tuple(self.c.execute("SELECT name,biz_no FROM contract_parties").fetchone()),("SYN supplier","0000000000"))
+        self.assertEqual(p["g2bBusinessParties"][0]["number_candidate_unverified"],"0000000000")
+        self.assertEqual(tuple(self.c.execute("SELECT name,biz_no FROM contract_parties").fetchone()),("SYN supplier",""))
         with self.assertRaises(SourceError): projection({"corpList":"unrecognized"})
 
     def test_opening_rank_not_award_and_standard_supplement(self):
@@ -139,6 +140,7 @@ class Core(unittest.TestCase):
         ret,report=smoke(self.session(f),DAY)
         self.assertEqual(ret,0);self.assertEqual(len(report["services"]),5)
         self.assertEqual(len(f.calls),5);self.assertEqual(report["services"]["process"]["outcome"],"reachable_empty")
+        self.assertEqual(report["services"]["process"]["scope"],"transport_only")
         self.assertFalse(self.c.execute("SELECT 1 FROM collection_state").fetchone())
 
     def test_a_b_a_observation_and_per_day_metrics(self):
@@ -189,6 +191,20 @@ class Core(unittest.TestCase):
         self.assertEqual(self.c.execute("SELECT count(*) FROM source_fingerprints").fetchone()[0],2)
         saved=self.c.execute("SELECT raw_json FROM source_records").fetchone()[0]
         self.assertNotIn("hidden-",saved); self.assertNotIn("g2bOriginalRowSHA256",saved)
+
+    def test_smoke_prefers_final_award_and_requires_identity_match(self):
+        class Check(Fake):
+            def get(self,s,d,page=1,size=100,identifier=None):
+                if s.kind=="process":
+                    if identifier!=("SYN-FINAL","003"):
+                        raise SourceError("wrong_process_candidate")
+                    return 1,[{"bidNtceNo":"SYN-FINAL","bidNtceOrd":"003","orderPlanNo":"SYN-P"}]
+                return super().get(s,d,page,size,identifier)
+        f=Check({stream("bid").id:[{"bidNtceNo":"SYN-BID","bidNtceOrd":"000"}],
+                 stream("award").id:[{"bidNtceNo":"SYN-FINAL","bidNtceOrd":"003","fnlSucsfDate":DAY}]})
+        ret,report=smoke(self.session(f),DAY)
+        self.assertEqual(ret,0)
+        self.assertEqual(report["services"]["process"]["scope"],"nonempty_identifier_match")
 
 if __name__=="__main__":
     unittest.main()

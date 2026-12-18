@@ -201,13 +201,19 @@ def smoke(session,day):
     # Each response is one page (size 1), not evidence of day completeness.
     s0=list(STREAMS.values())
     plan0=[next(s for s in s0 if s.kind==k and s.business in ("goods","all")) for k in ("bid","award","contract","std_contract")]
-    reports={}; source=None
+    reports={}; candidate_bid=None; candidate_award=None
     def sample(s,identifier=None):
-        nonlocal source
+        nonlocal candidate_bid,candidate_award
         total,rows=session.request(s,day,1,1,identifier)
-        if s.kind in ("bid","award") and rows and source is None:
-            n=val(rows[0],"bidNtceNo")
-            if n: source=(n,val(rows[0],"bidNtceOrd"))
+        if s.kind in ("bid","award") and rows:
+            r=rows[0]
+            n=val(r,"bidNtceNo")
+            if n:
+                ref=(n,val(r,"bidNtceOrd"))
+                if s.kind=="bid":
+                    candidate_bid=ref
+                elif val(r,"fnlSucsfDate","bidwinnrNm","bidwinnrBizno"):
+                    candidate_award=ref
         if s.kind=="process" and any(val(r,"bidNtceNo")!=identifier[0] or
                 (identifier[1] and val(r,"bidNtceOrd")!=identifier[1]) for r in rows):
             raise SourceError("process_identity_mismatch")
@@ -218,8 +224,11 @@ def smoke(session,day):
                 (session.id,s.service,s.op,total,len(rows),"reachable_nonempty" if rows else "reachable_empty"))
         reports[s.service]={"operation":s.op,"outcome":"reachable_nonempty" if rows else "reachable_empty",
                             "source_total":total,"sampled":len(rows)}
+        if s.kind=="process":
+            reports[s.service]["scope"]="nonempty_identifier_match" if rows else "transport_only"
     for s in plan0+[process_stream("goods")]:
         try:
+            source=candidate_award or candidate_bid
             if s.kind=="process" and not source:
                 raise SourceError("no_observed_bid_for_process")
             sample(s,source if s.kind=="process" else None)

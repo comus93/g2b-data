@@ -161,7 +161,7 @@ def observe(c, s, row, stamp):
     if source_hash:
         c.execute("""INSERT INTO source_fingerprints VALUES (?,?,?,?,?,?) ON CONFLICT(src,original_json_sha256,transform)
                    DO UPDATE SET last_seen_utc=excluded.last_seen_utc""",
-                  (src,source_hash,stamp,stamp,"f669520323672de7303afdb877614f083434f2ce","g2b-org-v1"))
+                  (src,source_hash,stamp,stamp,"f669520323672de7303afdb877614f083434f2ce","g2b-org-v2"))
     head=c.execute("SELECT latest_src FROM observed_heads WHERE stream=? AND entity_key=?",(s.id,ek)).fetchone()
     if head is None or head[0]!=src:
         c.execute("INSERT INTO observed_transitions(src,prior_src,observed_utc) VALUES (?,?,?)",(src,head[0] if head else None,stamp))
