@@ -7,5 +7,7 @@
   "schedule_enabled": false,
   "daily_limits": null,
   "run_budget": null,
-  "preflight_budget": null
+  "preflight_budget": null,
+  "backfill_enabled": false,
+  "backfill_until_kst": null
 }
