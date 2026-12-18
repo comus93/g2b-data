@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -106,7 +107,25 @@ def safe_child(receipt):
     ids=set(STREAMS)|{process_stream(b).id for b in BUSINESS}
     sources=receipt.get("service_errors",{})
     errs={k:safe_reason(v) for k,v in sources.items() if k in ids} if isinstance(sources,dict) else {}
-    return {"service_errors":errs}
+    conditional=receipt.get("conditional_process",{})
+    aggregate={k:n for k,n in conditional.items() if k in ("finished","returned_empty","pending","blocked")
+               and type(n) is int and n>=0} if isinstance(conditional,dict) else {}
+    return {"service_errors":errs,"conditional_process":aggregate}
+
+def day_bounds(path):
+    from g2b.streams import STREAMS
+    by={}
+    if path.is_file():
+        with sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True) as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE name='collection_state' AND type='table'").fetchone():
+                by={k:(n,observed,status) for k,n,observed,status in c.execute(
+                    "SELECT stream,expected,observed,status FROM collection_state WHERE cycle='baseline' AND day=?",(SOURCE,))
+                    if k in STREAMS}
+    totals=[n for n,r,s in by.values() if type(n) is int and n>=0]
+    return {"primary_streams_total":len(STREAMS),
+            "known_source_totals":len(totals),
+            "verified_streams":sum(s=="done" and type(n) is int and n==r for n,r,s in by.values()),
+            "minimum_primary_calls_for_day":len(STREAMS)-len(totals)+sum(max(1,(n+99)//100) for n in totals)}
 
 def full_day():
     if any(v for k,v in os.environ.items() if k.startswith("G2B_DRIVE_") or k=="G2B_EXPECT_HEAD"):
@@ -136,7 +155,7 @@ def full_day():
         usage=counters(path,DAY.isoformat()) if path.is_file() else dict.fromkeys(SERVICES,0)
         print(json.dumps({"elapsed_ms":round((perf_counter()-t)*1000),"attempts":usage,
               "current_total":sum(usage.values()),"today_combined":{k:usage[k]+SPENT[k] for k in SERVICES},
-              "core_exit":rc},sort_keys=True),flush=True)
+              "core_exit":rc,"coverage_lower_bound":day_bounds(path)},sort_keys=True),flush=True)
         good=path.is_file() and print_day(path,SOURCE)
         if rc!=0 or not good: stop("exact full-day evidence incomplete; temporary DB discarded, no deployment authorization")
         if sum(usage.values())>CAP or any(usage[k]+SPENT[k]>CAP for k in SERVICES):
