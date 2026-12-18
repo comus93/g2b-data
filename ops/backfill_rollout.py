@@ -1,7 +1,7 @@
 """Dedicated, holder-only release readiness and one bounded historical checkpoint.
 Never downloads, lists, or reports other user files. No raw rows, IDs or hashes in logs.
 """
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timezone
 import json
 import os
 from pathlib import Path
@@ -60,8 +60,6 @@ def source_evidence(*, opener=None):
 
 def no_overlap(now, *, opener=None):
     mid=datetime.combine(now.date(),time.min,KST).astimezone(timezone.utc)
-    prior=mid-timedelta(days=1)
-    stamp=prior.strftime("%Y-%m-%dT%H:%M:%SZ")
     auth=os.environ.get("GH_ACTIONS_READ_TOKEN")
     if not auth: fail("Actions history authorization missing; no provider calls allowed")
     file=Path(".github/g2b-read-request.json")
@@ -73,7 +71,7 @@ def no_overlap(now, *, opener=None):
             fail("an API preflight request is already dated today or later")
     # Public GitHub Actions history. The GitHub ephemeral token has read-only Actions access.
     url="https://api.github.com/repos/comus93/g2b-data/actions/workflows/g2b-ops.yml/runs?"+urlencode(
-         {"branch":"main","created":">="+stamp,"per_page":100})
+         {"branch":"main","per_page":100})
     q=Request(url,headers={"Authorization":"Bearer "+auth,"Accept":"application/vnd.github+json"})
     try:
         with (opener or build_opener(NoRedirect())).open(q,timeout=25) as r:
@@ -85,6 +83,7 @@ def no_overlap(now, *, opener=None):
             fail("Actions history incomplete")
     except (HTTPError,OSError,ValueError,KeyError,TypeError):
         fail("could not prove source preflight exclusion from Actions history")
+    # Check all admitted main runs so even an older stale queued read run blocks.
     for row in rows:
         title=row.get("display_title")
         status=row.get("status")
