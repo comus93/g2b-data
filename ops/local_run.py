@@ -187,6 +187,22 @@ def key_from_pipe():
     if not re.fullmatch(r"[A-Za-z0-9%+/_=.-]{16,512}",key):deny("private credential input format invalid")
     return key
 
+def admission_basis(old,old_prior,external,limits):
+    if any(old_prior[k]>external[k] or old[k]<old_prior[k] for k in SERVICES):
+        deny("reviewed prior admissions cannot reduce the durable counted baseline")
+    baseline={k:old[k]+external[k]-old_prior[k] for k in SERVICES}
+    if any(baseline[k]>limits[k] for k in SERVICES):
+        deny("durable local and external admissions already exceed this approved service cap")
+    return baseline
+
+def admitted_delta(after,baseline,limits,run_budget,reported,after_prior,external):
+    used={k:after[k]-baseline[k] for k in SERVICES}
+    if (any(v<0 for v in used.values()) or sum(used.values())>run_budget
+            or after_prior!=external or any(after[k]>limits[k] for k in SERVICES)
+            or type(reported) is not int or reported!=sum(used.values())):
+        deny("reported local attempt counts do not match durable admission rows")
+    return used
+
 def run(root,state,lock,p,limits,pr):
     released=p["release_sha"]
     date_args=["--date",DAY] if p["mode"]=="day" else ["--start",START,"--end",END]
@@ -214,11 +230,7 @@ def run(root,state,lock,p,limits,pr):
     # No previous real collection in this exact root is allowed to debit twice or bypass a narrower new amount.
     day=p["quota_kst_day"]; old=use_counts(root,day); old_prior=use_counts(root,day,prior=True)
     external=p["prior_external_attempts"]
-    if any(old_prior[k]>external[k] or old[k]<old_prior[k] for k in SERVICES):
-        deny("reviewed prior admissions cannot reduce the durable counted baseline")
-    baseline={k:old[k]+external[k]-old_prior[k] for k in SERVICES}
-    if any(baseline[k]>limits[k] for k in SERVICES):
-        deny("durable local and external admissions already exceed this approved service cap")
+    baseline=admission_basis(old,old_prior,external,limits)
     run_budget=min(p["run_budget"],sum(limits[k]-baseline[k] for k in SERVICES))
     if run_budget<=0:deny("all approved service headroom already used")
     retries=min(p["transport_retries"],run_budget)
@@ -238,11 +250,7 @@ def run(root,state,lock,p,limits,pr):
                        prior={"kst_day":day,"attempts":external},collect=True,stop_file=stop_file)
     after=use_counts(root,day)
     after_prior=use_counts(root,day,prior=True)
-    used={k:after[k]-baseline[k] for k in SERVICES}
-    if (any(v<0 for v in used.values()) or sum(used.values())>run_budget
-            or after_prior!=external or any(after[k]>limits[k] for k in SERVICES)
-            or report.get("attempted_calls")!=sum(used.values())):
-        deny("reported local attempt counts do not match durable admission rows")
+    used=admitted_delta(after,baseline,limits,run_budget,report.get("attempted_calls"),after_prior,external)
     print(json.dumps({"phase":"after_local_provider","admitted":used,"core_exit":rc,"aggregate":report,
                      **disk_guard(root,p["min_free_bytes"],p["max_workspace_bytes"])},sort_keys=True),flush=True)
     if rc==0:
