@@ -256,6 +256,7 @@ def smoke(session,day):
         with session.c:
             session.c.execute("INSERT OR REPLACE INTO smoke_diagnostics VALUES (?,?,?,?,?,?,?)",
              (session.id,s.service,stage,admitted,info["wire_attempts"],info["elapsed_ms"],info["wire_ms"]))
+        if failed and session.fail_fast: break
     return int(any(x["outcome"] not in ("reachable_empty","reachable_nonempty") for x in reports.values())),{"scope":"connectivity_sample_only","services":reports}
 
 def queue_unlinked_awards(c,day):
