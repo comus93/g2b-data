@@ -84,10 +84,18 @@ def no_duplicates(pairs):
         if k in out:deny("duplicate field in approved local receipt")
         out[k]=v
     return out
-def json_file(path,size=65536):
+def json_file(path,size=65536,expected_sha=None):
     lcheck(path,"file")
-    with path.open("rb") as f: buf=f.read(size+1)
+    fd=os.open(path,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0))
+    with os.fdopen(fd,"rb") as f:
+        info=os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:deny("approved receipt object changed before reading")
+        buf=f.read(size+1)
     if len(buf)>size:deny("approved local receipt exceeds size limit")
+    # Parse precisely the bytes which were independently approved, not an
+    # identically named file reopened after the hash check.
+    if expected_sha is not None and hashlib.sha256(buf).hexdigest()!=expected_sha:
+        deny("independent local receipt digest mismatch")
     try: return json.loads(buf,object_pairs_hook=no_duplicates)
     except (ValueError,UnicodeError):deny("invalid approved local receipt JSON")
 def atomic_json(path,data):
