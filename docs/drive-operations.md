@@ -32,3 +32,11 @@
 - 감사 링크는 private Drive 소유자와의 일대일 대화로만 공유한다. 공개 운영 리포트는 Actions run/커밋과 수집 기간·비식별 집계 결과만 사용한다.
 
 근거: [Drive 파일별 OAuth](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) · [바이너리 리비전 보관 한도](https://developers.google.com/workspace/drive/api/guides/manage-revisions) · [resumable upload](https://developers.google.com/workspace/drive/api/guides/manage-uploads) · [GitHub schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+
+## 키 없이 러너 연결만 구분하기
+
+2026-12-18 첫 인증 스모크에서는 4개 요청이 실패하고 조건부 과정조회는 선행 공고 식별자 부재로 생략됐다. 당시 로깅은 원인을 `unspecified`로 뭉뚱그렸으므로 로그만으로 데이터포털 권한 오류, 제한, 인증키 상태, 네트워크 장애 중 무엇인지 특정할 수 없다. 소요 시간의 패턴이 타임아웃과 일치하더라도 추정이다.
+
+진단 버전은 앞서 승인된 API 시도 자체와 **할당량 차감**, **실제 전송 경로 진입**, **전송·검증 소요시간**을 분리한다. 공개 Actions 집계에는 고정 코드/단계·정수·프로토콜 상태만 나온다. `no_observed_bid_for_process`로 생략된 서비스의 호출은 0이다. 요청 경로에 진입했다는 것은 DNS/TCP 단계에서 실패했을 수도 있어 서버가 차감했다는 증명은 아니다. 원본 응답 본문과 로그는 노출되지 않는다.
+
+분리 확인으로 진단 브랜치의 `G2B one-shot no-key network observation`에서만 네트워크를 한 번 확인한다. 이 잡은 비밀키·헤더 인증·쿼리 없이 고정 공식 물품 공고 URL에 GET을 한 번 보내고 TLS 및 응답 헤더 상태까지만 관측한다. 제공자의 401/403도 관측한 러너의 연결·TLS가 동작했다는 뜻일 수 있지만 **키 유효성, 개발 계정 권한, 정기 수집 가능성은 증명하지 않는다**. 반대로 타임아웃은 이 러너·이 시각의 직접 경로가 실패했다는 뜻이지 전체 IP 차단이나 API 장애 증명은 아니다. 별도 원격 호스트나 지역은 추정으로 덧붙이지 않는다. 응답 본문·IP·토큰·URL 쿼리는 출력하지 않고 리다이렉트를 따라가지 않는다. 이 관측은 기존 날짜별 인증 요청 제한을 바꾸거나 당일 재시도를 허용하지 않는다.
