@@ -1,0 +1,11 @@
+{
+  "reviewed_implementation": null,
+  "preflight_enabled": false,
+  "day_accepted": false,
+  "bootstrap_approved": false,
+  "mutation_approved": false,
+  "schedule_enabled": false,
+  "daily_limits": null,
+  "run_budget": null,
+  "preflight_budget": null
+}
