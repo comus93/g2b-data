@@ -24,11 +24,12 @@ def limits(text):
     return v
 
 class Session:
-    def __init__(self,c,wire,mode,per_job,per_run,daily):
+    def __init__(self,c,wire,mode,per_job,per_run,daily,fail_fast=False):
         if not 1<=per_job<=20 or not 1<=per_run<=10000:
             raise ValueError("invalid_call_budget")
         self.c,self.wire,self.jobcap,self.cap,self.daily=c,wire,per_job,per_run,daily
         self.calls=0
+        self.fail_fast=bool(fail_fast)
         with c:
             self.id=c.execute("INSERT INTO collection_runs(mode,started_utc,status) VALUES (?,?,'running')",
                 (mode,utc())).lastrowid
@@ -169,6 +170,8 @@ def collect(session,mode,start,end,as_of=None,reconcile=False):
                     with c:
                         c.execute("UPDATE collection_state SET status='blocked',reason=? WHERE id=?",(why,t["id"]))
                 errors[s.id]=why
+                if session.fail_fast:
+                    return 1,{"outcome":"source_blocked","service_errors":errors}
                 if why in ("daily_budget_exhausted","http_429","http_401","http_403") or why.startswith("api_error_"):
                     blocked.add(s.service)
                 break
