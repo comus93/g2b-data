@@ -1,13 +1,19 @@
 {
-  "reviewed_implementation": null,
-  "preflight_enabled": false,
+  "reviewed_implementation": "06d5b97fd4b021969dc26d2449077e9f629a5260",
+  "preflight_enabled": true,
   "day_accepted": false,
   "bootstrap_approved": false,
   "mutation_approved": false,
   "schedule_enabled": false,
-  "daily_limits": null,
-  "run_budget": null,
-  "preflight_budget": null,
+  "daily_limits": {
+    "bids": 120,
+    "awards": 120,
+    "contracts": 120,
+    "standard": 120,
+    "process": 120
+  },
+  "run_budget": 115,
+  "preflight_budget": 115,
   "backfill_enabled": false,
   "backfill_until_kst": null
 }
