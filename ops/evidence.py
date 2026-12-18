@@ -1,11 +1,20 @@
 """Fixed metrics, never arbitrary SQL column contents, error bodies or individual records."""
 import json
+import re
 import sqlite3
 from pathlib import Path
 from g2b.streams import BUSINESS, STREAMS, process_stream
 
 SERVICES={"bids","awards","contracts","standard","process"}
 OPS={s.op for s in STREAMS.values()}|{process_stream(b).op for b in BUSINESS}
+def safe_reason(value):
+    if not isinstance(value,str): return None
+    exact={"missing_api_key","no_observed_bid_for_process","malformed_api_response","service_not_allowed",
+           "source_total_drift","overlapping_source_pages","missing_page","page_count_mismatch","daily_budget_exhausted",
+           "run_budget_exhausted","unclassified_error","invalid_config_or_upstream_missing","malformed_response",
+           "missing_primary_contract_number","missing_primary_notice_number","invalid_json","unsupported_content_type",
+           "invalid_page","process_id_mismatch","conditional_lookup_too_large","missing_upstream","network_error"}
+    return value if value in exact or re.fullmatch(r"(api_error_[0-9]{1,3}|http_(401|403|429|5[0-9]{2}))",value) else "unspecified"
 def print_probe(path,day):
     report={}
     if Path(path).exists():
@@ -14,7 +23,8 @@ def print_probe(path,day):
                 for service,op,n,sampled,outcome in c.execute("SELECT service,op,total,page_rows,outcome FROM smoke_results"):
                     if service in SERVICES and op in OPS:
                         report[service]={"op":op,"outcome":outcome if outcome in ("reachable_nonempty","reachable_empty") else "failed",
-                                         "source_rows":n if type(n)==int else None,"sampled":sampled if type(sampled)==int else None}
+                                         "source_rows":n if type(n)==int else None,"sampled":sampled if type(sampled)==int else None,
+                                         "cause":None if outcome in ("reachable_nonempty","reachable_empty") else safe_reason(outcome)}
     for service in SERVICES: report.setdefault(service,{"outcome":"not_verified"})
     print("probe date="+day+" "+json.dumps(report,sort_keys=True))
     return all(s["outcome"] in ("reachable_nonempty","reachable_empty") for s in report.values())
@@ -44,6 +54,7 @@ def print_day(path,day):
         for rec in report:
             r=bystream.get(rec["operation"]+":"+rec["business"],{})
             rec["measured_pages"]=r.get("measured_pages",0)
+            rec["cause"]=safe_reason(r.get("reason"))
             rec["fields"]={k:n for k,n in r.get("metrics",{}).items() if k in metric_names and type(n)==int}
         # The ephemeral day-check snapshot contains only this day. Always numerator + denominator.
         identity={}
