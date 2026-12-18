@@ -72,6 +72,13 @@ def counts(path):
         existing={x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         return {t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables if t in existing}
 
+def progress(path):
+    with sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True) as c:
+        tables={x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "collection_state" not in tables: return 0
+        v=c.execute("SELECT coalesce(sum(observed+(status='done')),0) FROM collection_state WHERE cycle='baseline'").fetchone()[0]
+        if "process_queue" in tables: v+=c.execute("SELECT count(*) FROM process_queue WHERE status='done'").fetchone()[0]
+        return int(v)
 def preflight_slots(mode,now):
     # No Drive needed for sample. Read-only Actions history prevents arbitrary same-day replay.
     # Old-day reruns are refused, so created_at is a stable budget day. No code from event inputs.
@@ -127,7 +134,8 @@ def execute(mode,path,now,slot):
             or os.getenv("G2B_CHECKED_HEAD")!=os.environ["GITHUB_SHA"] or not re.fullmatch(r"[a-f0-9]{40}",os.getenv("G2B_RELEASE_SHA",""))):
         fail("run from independently reviewed main SHA only; reruns disabled")
     event=os.getenv("GITHUB_EVENT_NAME")
-    if event=="schedule" and (mode!="incremental" or not enabled("G2B_SCHEDULE_ENABLED")): fail("schedule is not enabled")
+    if event=="schedule" and not ((mode=="incremental" and enabled("G2B_SCHEDULE_ENABLED")) or
+                                  (mode=="backfill" and enabled("G2B_BACKFILL_ENABLED"))): fail("schedule is not enabled")
     if event not in ("schedule","workflow_dispatch","push") or (event=="push" and mode not in LIVE): fail("unsupported event")
     if mode in LIVE or mode in ("backfill","incremental"):
         if (now.replace(hour=23,minute=59,second=59)-now)<timedelta(minutes=65):
@@ -182,7 +190,14 @@ def execute(mode,path,now,slot):
         print("Restored known-good pinned revision; baseline must be revalidated.")
         return
     if original.get("appProperties",{}).get("pendingGood"): fail("unfinished publish; recover before collection")
+    meta=original.get("appProperties",{})
+    if mode=="backfill" and event=="schedule":
+        if meta.get("baselineReady")=="true":
+            print("Historical baseline already verified. No additional collection."); return
+        if meta.get("backfillStop")=="true":
+            fail("historical continuation stopped; inspect failure and start a fresh manual backfill after correction")
     d.download(path,original)
+    before=progress(path) if mode=="backfill" else 0
     if not enabled("G2B_DAY_ACCEPTED"): fail("5-service and complete-day data/coverage must be independently accepted")
     if mode=="incremental" and original.get("appProperties",{}).get("baselineReady")!="true":
         fail("validated 90-day initial baseline required")
@@ -193,11 +208,16 @@ def execute(mode,path,now,slot):
         target,asof,sun=window(now,slot)
         cmd=["incremental","--date",target,"--as-of",asof]+(["--reconcile"] if sun else [])
     status=core(cmd+["--budget","20","--run-budget",str(n)],path,limits=actual)
-    if status not in (0,75): fail("collector failed; prior DB kept and quota reserve retained")
+    if status not in (0,75):
+        if mode=="backfill": prop(d,"backfillStop","true")
+        fail("collector failed; prior DB kept and quota reserve retained")
     verify(path,full=(mode=="backfill" and status==0))
     if d.require_head(original).get("appProperties",{}).get("quotaDay")!=today: fail("budget day changed")
     d.publish(path,original)
-    if mode=="backfill" and status==0: prop(d,"baselineReady","true")
+    if mode=="backfill":
+        stalled=int(meta.get("backfillStalls","0"))+1 if status==75 and progress(path)<=before else 0
+        d.props({"backfillStalls":str(stalled),"backfillStop":"true" if stalled>=2 else "false"})
+        if status==0: prop(d,"baselineReady","true")
     account(d,path,today,old,actual,base)
     print("phase="+("checked-partial" if status==75 else "complete")+" size="+str(path.stat().st_size)+" aggregate_rows="+json.dumps(counts(path),sort_keys=True))
     if status==75: fail("validated checkpoint saved; unfinished work will resume; this is not a completed collection")
