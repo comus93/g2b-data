@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 BOOLS=("preflight_enabled","day_accepted","bootstrap_approved","mutation_approved","schedule_enabled")
@@ -19,8 +19,13 @@ def invoke(event,mode,slot):
     if event=="schedule" and not p["schedule_enabled"]: return False
     if event=="push":
         request=json.loads(Path(".github/g2b-read-request.json").read_text())
-        if request!={"kst_day":datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat(),"action":"smoke-then-day"}:
+        today=datetime.now(ZoneInfo("Asia/Seoul")).date()
+        if set(request)-{"kst_day","action","target_day"} or request.get("kst_day")!=today.isoformat() or request.get("action")!="smoke-then-day":
             raise ValueError("stale or unrecognized read-only request")
+        if "target_day" in request:
+            target=date.fromisoformat(request["target_day"])
+            if not 1<=(today-target).days<=7: raise ValueError("not a recent completed day")
+            ghwrite("G2B_TARGET_DAY",target.isoformat(),os.environ["GITHUB_ENV"])
     sha=p["reviewed_implementation"]
     if not isinstance(sha,str) or not re.fullmatch("[a-f0-9]{40}",sha): raise ValueError("no reviewed code release")
     subprocess.run(["git","merge-base","--is-ancestor",sha,"HEAD"],check=True)
