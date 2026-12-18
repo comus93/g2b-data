@@ -66,6 +66,7 @@ jobs:
           G2B_DRIVE_FILE_ID: ${{ (github.event_name != 'push' && inputs.mode != 'smoke' && inputs.mode != 'day-check') && secrets.G2B_DRIVE_FILE_ID || '' }}
           G2B_DRIVE_CANARY_ID: ${{ (github.event_name != 'push' && inputs.mode != 'smoke' && inputs.mode != 'day-check') && secrets.G2B_DRIVE_CANARY_ID || '' }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then MODE="$G2B_SCHEDULE_MODE"; fi
           if [ "$MODE" = "smoke-day" ]; then
             "$RUNNER_TEMP/upstream/.venv/bin/python" -m ops.run smoke
             "$RUNNER_TEMP/upstream/.venv/bin/python" -m ops.run day-check
