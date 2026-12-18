@@ -33,7 +33,19 @@ def print_day(path,day):
             report.append({"service":s.service,"business":s.business,"kind":s.kind,"operation":s.op,
                            "status":status if status in ("done","pending","blocked") else "not_verified",
                            "source_total":total,"observed":read,"pages":pages})
-        # The day-check snapshot contains only this day. Always numerator + denominator.
+        from g2b.db import stats
+        c.row_factory=sqlite3.Row
+        scan=stats(c,day).get("scans",[])
+        metric_names={"distinct_rows","duplicate_rows","rows_with_title","rows_with_registration_time",
+            "rows_with_item","rows_with_open_time","rows_with_award_time","rows_with_sign_date","rows_with_amount",
+            "rows_with_notice","rows_with_contract","rows_with_ordinal","rows_with_supplier_name",
+            "rows_with_supplier_number","rows_with_demand_agency","rows_with_multiple_parties"}
+        bystream={r["stream"]:r for r in scan if r["cycle"]=="baseline" and r["stream"] in STREAMS}
+        for rec in report:
+            r=bystream.get(rec["operation"]+":"+rec["business"],{})
+            rec["measured_pages"]=r.get("measured_pages",0)
+            rec["fields"]={k:n for k,n in r.get("metrics",{}).items() if k in metric_names and type(n)==int}
+        # The ephemeral day-check snapshot contains only this day. Always numerator + denominator.
         identity={}
         for label,table,col in (("winning_supplier_id","awards","biz_no"),("party_supplier_id","contract_parties","biz_no"),
                                 ("award_amount","awards","amount"),("contract_value","contracts","amount"),
@@ -49,4 +61,4 @@ def print_day(path,day):
         calls={k:v for k,v in c.execute("SELECT service,sum(attempts) FROM quota_usage GROUP BY service") if k in SERVICES and type(v)==int}
     print("day date="+day+" "+json.dumps({"streams":report,"fields":identity,"reconciliation":matched,"actual_attempts":calls},
                                            sort_keys=True,separators=(",",":")))
-    return all(r["status"]=="done" and r["source_total"]==r["observed"] for r in report)
+    return all(r["status"]=="done" and r["source_total"]==r["observed"] and r["measured_pages"]==r["pages"] for r in report)
