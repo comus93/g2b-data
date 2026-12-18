@@ -135,6 +135,10 @@ def accepted_counts(report):
     return out
 
 def bounded_initial(path,now,receipt):
+    pilot_id=os.getenv("GITHUB_RUN_ID","")
+    pilot_sha=os.getenv("GITHUB_SHA","")
+    if not re.fullmatch(r"[0-9]{1,16}",pilot_id) or not re.fullmatch(r"[a-f0-9]{40}",pilot_sha):
+        fail("first pilot provenance is missing")
     spent=permit_first(now,receipt)
     service_limits={k:POLICY_CAP-spent[k] for k in SERVICES}
     if not any(service_limits.values()) or min(service_limits.values())<0:
@@ -202,7 +206,14 @@ def bounded_initial(path,now,receipt):
     mark("checkpoint_upload_readback_verified",t,bytes=path.stat().st_size,sqlite_integrity=True,
          sha256_match=True,same_file_id=True,checks=3,transfers=d.transfer_metrics)
     account(d,path,day,old,actual,base)
-    if full: d.props({"backfillPhase":"verified_complete","baselineReady":"true"})
+    # The live head and app-private provenance must match before any future
+    # continuation. Never print these Drive revision identifiers.
+    d.require_head(published)
+    d.props({"backfillPhase":"verified_complete" if full else "checkpoint_incomplete",
+             "baselineReady":"true" if full else "false",
+             "checkpointGithubRun":pilot_id,"checkpointGithubHead":pilot_sha,
+             "verifiedCheckpointHead":published["headRevisionId"]})
+    d.require_head(published)
     print(json.dumps({"phase":"verified_complete" if full else "checkpoint_incomplete_not_promoted",
               "coverage":summary,"aggregate_row_counts":counts(path)},sort_keys=True),flush=True)
     if not full: print("Bounded initial checkpoint saved; 90-day completion and both schedules remain OFF.",flush=True)
