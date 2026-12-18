@@ -9,16 +9,32 @@ SERVICES={"bids","awards","contracts","standard","process"}
 OPS={s.op for s in STREAMS.values()}|{process_stream(b).op for b in BUSINESS}
 def safe_reason(value):
     if not isinstance(value,str): return None
-    exact={"missing_api_key","no_observed_bid_for_process","malformed_api_response","service_not_allowed",
+    # Exact names from the pinned upstream client branches and our local validator;
+    # only protocol status numerals are admitted, never upstream messages.
+    exact={"transport_error","response_too_large","invalid_json_response","api_error_unknown",
+           "missing_or_invalid_total_count","invalid_items_shape","inconsistent_total_count",
+           "page_item_count_exceeds_reported_total","page_size_mismatch","page_number_mismatch",
+           "process_identity_mismatch","process_requires_bid","unsupported_composite_shape",
+           "unsupported_composite_layout","unknown_corp_layout","unknown_agency_layout",
+           "missing_corp_identity","missing_agency_identity","unknown_service","missing_api_key","no_observed_bid_for_process","malformed_api_response","service_not_allowed",
            "source_total_drift","overlapping_source_pages","missing_page","page_count_mismatch","daily_budget_exhausted",
            "run_budget_exhausted","unclassified_error","invalid_config_or_upstream_missing","malformed_response",
            "missing_primary_contract_number","missing_primary_notice_number","invalid_json","unsupported_content_type",
            "invalid_page","process_id_mismatch","conditional_lookup_too_large","missing_upstream","network_error"}
-    return value if value in exact or re.fullmatch(r"(api_error_[0-9]{1,3}|http_(401|403|429|5[0-9]{2}))",value) else "unspecified"
+    return value if value in exact or re.fullmatch(r"(api_error_[0-9]{1,3}|http_[1-5][0-9]{2})",value) else "unspecified"
+def call_counts(db):
+    counts=dict.fromkeys(sorted(SERVICES),0)
+    if not db.execute("SELECT count(*) FROM sqlite_master WHERE name='quota_usage' AND type='table'").fetchone()[0]:
+        return None
+    for service,n in db.execute("SELECT service,sum(attempts) FROM quota_usage GROUP BY service"):
+        if service in counts and type(n)==int and n>=0: counts[service]=n
+    return counts
+
 def print_probe(path,day):
-    report={}
+    report={}; calls=None
     if Path(path).exists():
         with sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True) as c:
+            calls=call_counts(c)
             if c.execute("SELECT count(*) FROM sqlite_master WHERE name='smoke_results' AND type='table'").fetchone()[0]:
                 for service,op,n,sampled,outcome in c.execute("SELECT service,op,total,page_rows,outcome FROM smoke_results"):
                     if service in SERVICES and op in OPS:
@@ -26,7 +42,14 @@ def print_probe(path,day):
                                          "source_rows":n if type(n)==int else None,"sampled":sampled if type(sampled)==int else None,
                                          "cause":None if outcome in ("reachable_nonempty","reachable_empty") else safe_reason(outcome)}
     for service in SERVICES: report.setdefault(service,{"outcome":"not_verified"})
-    print("probe date="+day+" "+json.dumps(report,sort_keys=True))
+    for service, record in report.items():
+        n=calls.get(service) if calls is not None else None
+        record["attempts"]=n
+        if n==0:
+            record["outcome"]="skipped"
+        if service=="process" and record["outcome"] in ("reachable_nonempty","reachable_empty"):
+            record["scope"]="nonempty_identifier_match" if record["outcome"]=="reachable_nonempty" else "transport_only"
+    print("probe date="+day+" "+json.dumps({"services":report,"total_attempts":sum(calls.values()) if calls is not None else None},sort_keys=True))
     return all(s["outcome"] in ("reachable_nonempty","reachable_empty") for s in report.values())
 
 def print_day(path,day):
@@ -69,7 +92,7 @@ def print_day(path,day):
         for kind in ("std_bid","std_contract","std_award"):
             matched[kind]=dict(zip(("reference_rows","related_primary_key","without_match","incomparable"),c.execute(
               "SELECT count(*),coalesce(sum(has_primary_key_match=1),0),coalesce(sum(has_primary_key_match=0),0),count(*)-count(has_primary_key_match) FROM reconciliation WHERE stream_kind=?",(kind,)).fetchone()))
-        calls={k:v for k,v in c.execute("SELECT service,sum(attempts) FROM quota_usage GROUP BY service") if k in SERVICES and type(v)==int}
-    print("day date="+day+" "+json.dumps({"streams":report,"fields":identity,"reconciliation":matched,"actual_attempts":calls},
+        calls=call_counts(c)
+    print("day date="+day+" "+json.dumps({"streams":report,"fields":identity,"reconciliation":matched,"actual_attempts":calls,"total_attempts":sum(calls.values()) if calls is not None else None},
                                            sort_keys=True,separators=(",",":")))
     return all(r["status"]=="done" and r["source_total"]==r["observed"] and r["measured_pages"]==r["pages"] for r in report)
