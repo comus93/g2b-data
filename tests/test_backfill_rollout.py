@@ -71,8 +71,8 @@ class RolloutTests(unittest.TestCase):
     def test_40_call_path_and_verified_checkpoint_only(self):
         with tempfile.TemporaryDirectory() as temp:
             for pages,status in ((0,75),(1,1),(1,75)):
-                root=Path(temp);p=root/"stage.db";p.unlink(missing_ok=True)
-                seed=root/"fixture.db";seed.unlink(missing_ok=True);new_db(seed)
+                root=Path(temp)/f"case-{pages}-{status}";root.mkdir()
+                p=root/"stage.db";seed=root/"fixture.db";new_db(seed)
                 target=Endpoint(seed,"live","known")
                 target.props0["testedSha"]="b"*40
                 now=datetime.now(KST)
@@ -101,7 +101,8 @@ class RolloutTests(unittest.TestCase):
                      redirect_stdout(StringIO()) as out:
                     if status==75 and pages==1: bounded_initial(p,now)
                     else:
-                        with self.assertRaises(Problem): bounded_initial(p,now)
+                        expected="no verified page" if not pages else "initial slice failed"
+                        with self.assertRaisesRegex(Problem,expected): bounded_initial(p,now)
                 self.assertEqual(target.published,int(status==75 and pages==1))
                 if target.published:
                     self.assertEqual(target.props0["baselineReady"],"false")
