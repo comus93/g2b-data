@@ -248,10 +248,11 @@ def bounded_initial(path,now):
     if dig(path)==m["md5Checksum"]:
         fail("no verifiable progress to publish")
     d.props({"backfillPhase":"checkpoint_incomplete","baselineReady":"false"})
+    d.transfer_metrics=[]
     published=d.publish(path,m)
     d.require_head(published)
     mark("checkpoint_upload_readback_verified",t,bytes=path.stat().st_size,sqlite_integrity=True,
-         sha256_match=True,same_file_id=True)
+         sha256_match=True,same_file_id=True,checks=3,transfers=d.transfer_metrics)
     account(d,path,day,old,actual,base)
     if full: d.props({"backfillPhase":"verified_complete","baselineReady":"true"})
     print(json.dumps({"phase":"verified_complete" if full else "checkpoint_incomplete_not_promoted",
