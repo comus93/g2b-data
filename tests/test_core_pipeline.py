@@ -206,5 +206,70 @@ class Core(unittest.TestCase):
         self.assertEqual(ret,0)
         self.assertEqual(report["services"]["process"]["scope"],"nonempty_identifier_match")
 
+    def test_smoke_tells_failed_wire_from_skipped_process(self):
+        from urllib.error import URLError
+        from sionlab_procurement.client import Client
+        with mock.patch.object(Client,"_fetch",side_effect=URLError(TimeoutError("SYN_URL_SHOULD_NOT_APPEAR"))) as http:
+            w=Wire("SYN-FAKE-KEY");w.client.interval=0
+            ret,report=smoke(self.session(w),DAY)
+        self.assertEqual(ret,1);self.assertEqual(http.call_count,4)
+        for service in ("awards","bids","contracts","standard"):
+            r=report["services"][service]
+            self.assertEqual((r["reason"],r["stage"],r["admitted_attempts"],r["wire_attempts"]),
+                    ("network_timeout","native_https",1,1))
+            self.assertIsInstance(r["wire_ms"],int)
+        r=report["services"]["process"]
+        self.assertEqual((r["outcome"],r["stage"],r["admitted_attempts"],r["wire_attempts"],r["wire_ms"]),
+                         ("not_attempted","prerequisite",0,0,None))
+        self.assertNotIn("SYN_URL_SHOULD_NOT_APPEAR",json.dumps(report))
+        self.assertEqual(tuple(self.c.execute("SELECT admitted_attempts,wire_attempts,stage FROM smoke_diagnostics WHERE service='process'").fetchone()),
+                         (0,0,"prerequisite"))
+        self.assertEqual(self.c.execute("SELECT sum(attempts) FROM quota_usage").fetchone()[0],4)
+
+    def test_safe_native_reasons_are_finite_no_source_text(self):
+        import errno
+        import socket
+        import ssl
+        from urllib.error import HTTPError,URLError
+        from sionlab_procurement.client import Client
+        from g2b.wire import transport_reason,native_reason
+        cases=[
+            (URLError(socket.gaierror(-2,"SYN DNS DETAILS")),"dns_resolution_failed"),
+            (URLError(ssl.SSLCertVerificationError("SYN TLS DETAILS")),"tls_validation_failed"),
+            (ssl.SSLError("SYN TLS DETAILS"),"tls_protocol_error"),
+            (ConnectionRefusedError(),"connection_refused"),
+            (OSError(errno.ENETUNREACH,"SYN"),"network_unreachable"),
+            (URLError(ConnectionResetError()),"connection_reset"),
+            (URLError("SYN UNTRUSTED ROUTE"),"network_error"),
+        ]
+        for exc,reason in cases:
+            self.assertEqual(transport_reason(exc),reason)
+        self.assertEqual(native_reason("https://example.invalid/?secret=SYN"),"upstream_error_unspecified")
+        self.assertEqual(native_reason("missing_or_invalid_total_count"),"missing_or_invalid_total_count")
+        self.assertEqual(native_reason("transport_error"),"transport_error")
+        self.assertEqual(native_reason("api_error_30"),"api_error_30")
+        for fake_response,reason,stage in (
+            ({"ok":False,"reason":"untrusted_source_text_123"},"upstream_error_unspecified","response_validate"),
+            ({"ok":False,"reason":"invalid_json_response"},"invalid_json_response","response_decode"),
+            ({"response":{"header":{"resultCode":"00"},"body":{"items":[]}}},"missing_or_invalid_total_count","response_validate"),
+        ):
+            with mock.patch.object(Client,"_fetch",return_value=fake_response):
+                w=Wire("SYN-FAKE-KEY")
+                with self.assertRaisesRegex(SourceError,reason): w.get(stream("contract"),DAY)
+                self.assertEqual(w.diagnostic["stage"],stage)
+        with mock.patch.object(Client,"_fetch",side_effect=HTTPError("https://example.invalid/?secret=SYN",429,"SYN",None,None)):
+            w=Wire("SYN-FAKE-KEY")
+            with self.assertRaisesRegex(SourceError,"http_429"): w.get(stream("contract"),DAY)
+            self.assertEqual(w.diagnostic["stage"],"native_https")
+
+    def test_invalid_query_does_not_enter_transport(self):
+        from sionlab_procurement.client import Client
+        with mock.patch.object(Client,"_fetch",side_effect=AssertionError("unreachable")) as http:
+            w=Wire("SYN-FAKE-KEY")
+            with self.assertRaisesRegex(SourceError,"upstream_query_rejected"):
+                w.get(stream("contract"),DAY,0)
+        self.assertFalse(http.called)
+        self.assertEqual(w.diagnostic,{"wire_attempts":0,"wire_ms":None,"stage":"request_parameters"})
+
 if __name__=="__main__":
     unittest.main()

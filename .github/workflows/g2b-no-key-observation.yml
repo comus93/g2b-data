@@ -1,0 +1,38 @@
+name: G2B one-shot no-key network observation
+on:
+  push:
+    branches: [astra/g2b-diagnostics-r02]
+    paths: [.github/g2b-no-key-request.json]
+permissions:
+  contents: read
+concurrency:
+  group: g2b-one-shot-no-key-observation
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: >-
+      github.repository == 'comus93/g2b-data' &&
+      github.ref == 'refs/heads/astra/g2b-diagnostics-r02' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the dated one-shot observation request
+        run: |
+          test "$(git rev-list --count HEAD -- .github/g2b-no-key-request.json)" = "1"
+          python3 -I - <<'PY'
+          import json
+          from datetime import datetime
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          p=Path(".github/g2b-no-key-request.json")
+          day=datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
+          if json.loads(p.read_text())!={"kst_day":day,"action":"observe-official-bids-headers"}:
+              raise SystemExit("Invalid or stale observation request")
+          PY
+      - name: Observe one response, no key, no query, no response body
+        run: python3 -I ops/no_key_probe.py
