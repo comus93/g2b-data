@@ -9,6 +9,7 @@ import re
 import sqlite3
 import tempfile
 from pathlib import Path
+from time import perf_counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -17,6 +18,7 @@ API = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 TOKEN = "https://oauth2.googleapis.com/token"
 SCOPE = "https://www.googleapis.com/auth/drive.file"
+AUTHORIZED_PARENT_SHA256 = "cb04d5e01388aeda639165d521422ac5e1a7bb10147f2397aea96f85d6a25f99"
 FULL_SCOPE = "https://www.googleapis.com/auth/drive"
 FOLDER_FIELDS = "id,mimeType,trashed,ownedByMe,driveId,shared,permissions(type,role),capabilities(canAddChildren)"
 CHUNK = 8 * 1024 * 1024
@@ -68,13 +70,16 @@ class Drive:
         self.name = "g2b.db" if role == "live" else "g2b-canary.sqlite"
         self.base = API+"/"+self.id
         self.net = build_opener(NoRedirect())
+        self.transfer_metrics = None
 
     @classmethod
     def from_env(cls, role):
-        return cls.configured_pair()[role]
+        target=cls.configured_pair()[role]
+        target.check_folder()
+        return target
 
     @classmethod
-    def configured_pair(cls, expected_parent_sha256=None):
+    def configured_pair(cls, expected_parent_sha256=AUTHORIZED_PARENT_SHA256):
         live,canary=opaque(os.getenv("G2B_DRIVE_FILE_ID")),opaque(os.getenv("G2B_DRIVE_CANARY_ID"))
         folder=opaque(os.getenv("G2B_DRIVE_FOLDER_ID"))
         if len({live,canary,folder})!=3: raise Problem("production, canary and folder identifiers must differ")
@@ -153,6 +158,7 @@ class Drive:
         return self.request("GET",self.base+"/revisions/"+opaque(rid),params={"fields":REV})[2]
 
     def download(self, path, m, rid=None):
+        started=perf_counter()
         self.check(m)
         which=self.rev(rid) if rid else m
         if rid and not which.get("keepForever"): raise Problem("only pinned rollback revisions accepted")
@@ -161,8 +167,14 @@ class Drive:
         if dig(path)!=which.get("md5Checksum") or os.path.getsize(path)!=int(which.get("size",-1)):
             raise Problem("download checksum/size mismatch")
         sqlite_ok(path)
+        self.measure_transfer("download",path,started)
+
+    def measure_transfer(self,name,path,started):
+        if self.transfer_metrics is not None:
+            self.transfer_metrics.append({"kind":name,"bytes":os.path.getsize(path),"elapsed_ms":round((perf_counter()-started)*1000)})
 
     def upload(self,path,*,create=False):
+        started=perf_counter()
         total=os.path.getsize(path)
         meta=({"id":self.id,"name":self.name,"mimeType":"application/x-sqlite3",
                "parents":[self.parent],"appProperties":{"collector":TAG,"role":self.role}} if create else {})
@@ -181,6 +193,7 @@ class Drive:
                     raise Problem("unexpected incomplete chunk acknowledgment")
                 if end==total-1 and st not in (200,201):
                     raise Problem("upload is not committed")
+        self.measure_transfer("upload",path,started)
 
     def bootstrap_target(self,path):
         # An existing file is admissible only as an exact, read-only pristine target.

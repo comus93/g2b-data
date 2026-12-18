@@ -8,9 +8,14 @@ from time import monotonic_ns
 from .db import digest, observe, utc, measures, encode
 from .streams import STREAMS, BUSINESS, dates, process_stream
 from .wire import SourceError, val
+from .guard import Pause
 
 KST = ZoneInfo("Asia/Seoul")
 SERVICES = ("awards","contracts","standard","bids","process")
+VOLATILE = frozenset({"source_total_drift","overlapping_source_pages","missing_page","page_count_mismatch"})
+
+def kst_day():
+    return datetime.now(KST).date().isoformat()
 
 def limits(text):
     if not text:
@@ -24,11 +29,12 @@ def limits(text):
     return v
 
 class Session:
-    def __init__(self,c,wire,mode,per_job,per_run,daily):
+    def __init__(self,c,wire,mode,per_job,per_run,daily,guard=None):
         if not 1<=per_job<=20 or not 1<=per_run<=10000:
             raise ValueError("invalid_call_budget")
         self.c,self.wire,self.jobcap,self.cap,self.daily=c,wire,per_job,per_run,daily
         self.calls=0
+        self.guard=guard
         with c:
             self.id=c.execute("INSERT INTO collection_runs(mode,started_utc,status) VALUES (?,?,'running')",
                 (mode,utc())).lastrowid
@@ -36,7 +42,8 @@ class Session:
     def request(self,s,day,page=1,size=100,identifier=None,cycle=""):
         if self.calls>=self.cap:
             raise SourceError("run_budget_exhausted")
-        now=datetime.now(KST).date().isoformat()
+        if self.guard is not None: self.guard.admit(self.c)
+        now=kst_day()
         with self.c:
             self.c.execute("INSERT OR IGNORE INTO quota_usage VALUES (?,?,0)",(now,s.service))
             if self.c.execute("UPDATE quota_usage SET attempts=attempts+1 WHERE kst_day=? AND service=? AND attempts<?",
@@ -93,6 +100,8 @@ def require_range(c,start,end):
         complete={k[0] for k in c.execute("SELECT stream FROM collection_state WHERE cycle='baseline' AND day=? AND status='done'",(day,))}
         if complete!=set(STREAMS):
             raise SourceError("range_incomplete")
+    if c.execute("SELECT count(*) FROM baseline_process_plan WHERE day BETWEEN ? AND ?",(start,end)).fetchone()[0]!=len(tuple(dates(start,end))):
+        raise SourceError("range_incomplete")
     if c.execute("SELECT 1 FROM process_queue WHERE day BETWEEN ? AND ? AND status<>'done' LIMIT 1",(start,end)).fetchone():
         raise SourceError("range_incomplete")
 
@@ -105,7 +114,12 @@ def store_page(c,t,rows,total):
         raise SourceError("page_count_mismatch")
     with c:
         stamp=utc()
-        hashes=[observe(c,s,row,stamp) for row in rows]
+        hashes=[]
+        for row in rows:
+            projected=observe(c,s,row,stamp)
+            hashes.append(row.get("g2bOriginalRowSHA256") or projected)
+        # Privacy-filtered equality is not proof of original wire overlap.
+        # True duplicate original rows across pages remain ambiguous.
         unique=set(hashes)
         for h in unique:
             old=c.execute("SELECT page FROM page_members WHERE task=? AND fingerprint=?",(t["id"],h)).fetchone()
@@ -129,20 +143,41 @@ def invalidate_window(c,t,reason):
         for lower in ("page_receipts","page_members"):
             c.execute("DELETE FROM "+lower+" WHERE task=?",(t["id"],))
         c.execute("""UPDATE collection_state SET next_page=1,observed=0,expected=NULL,status='blocked',
-                  reason=?,restarts=restarts+1 WHERE id=?""",(reason,t["id"]))
+                  reason=?,restart_kst_day=?,restarts=restarts+1 WHERE id=?""",(reason,kst_day(),t["id"]))
 
 def collect(session,mode,start,end,as_of=None,reconcile=False):
     c=session.c
     pairs=plan(c,mode,start,end,as_of,reconcile)
     selected=set(pairs)
-    # Includes unfinished earlier cycles when catching up. Run limits and
-    # daily admission prevent a second dispatch from expanding quota.
-    pending=c.execute("SELECT * FROM collection_state WHERE status<>'done' ORDER BY day,id").fetchall()
-    errors={}; blocked=set()
+    historical=mode=="backfill"
+    today=kst_day()
+    # Historical conditional lookups start after each sealed day, not after
+    # all 2,340 primary windows. Limit the first slice so a persistent process
+    # backlog cannot consume the entire primary collection run.
+    process_pause=None
+    if historical:
+        for day in sealed_unplanned_days(c,start,end):
+            plan_baseline_process(c,day)
+        cap=min(6,max(1,session.cap//5))
+        result,info=run_processes(session,start,end,call_ceiling=cap,recover_volatile=True)
+        if result==1:
+            return 1,{"outcome":"source_blocked","reason":info["reason"],"conditional_process":info}
+        process_pause=info["reason"] if result==75 else None
+    if mode=="incremental":
+        pending=c.execute("SELECT * FROM collection_state WHERE status<>'done' ORDER BY day,id").fetchall()
+    else:
+        pending=c.execute("""SELECT * FROM collection_state WHERE status<>'done' AND cycle='baseline'
+                 AND day BETWEEN ? AND ? ORDER BY day,id""",(start,end)).fetchall()
+    errors={}; blocked=set(); fatal=False; volatile=(process_pause=="volatile_page_reset")
     for t0 in pending:
+        if session.calls>=session.cap:
+            break
         if mode!="incremental" and (t0["cycle"],t0["day"]) not in selected:
             continue
         s=STREAMS[t0["stream"]]
+        if historical and t0["restart_kst_day"]==today:
+            volatile=True
+            continue
         if s.service in blocked:
             continue
         while session.calls<session.cap:
@@ -161,41 +196,81 @@ def collect(session,mode,start,end,as_of=None,reconcile=False):
                         break
                     total,rows=session.request(s,t["day"],page,cycle=t["cycle"])
                     store_page(c,t,rows,total)
+            except Pause:
+                raise
             except SourceError as err:
                 why=err.code
-                if why in ("source_total_drift","overlapping_source_pages","missing_page","page_count_mismatch"):
+                if why in VOLATILE:
                     invalidate_window(c,t,why)
+                    volatile=True
                 else:
                     with c:
                         c.execute("UPDATE collection_state SET status='blocked',reason=? WHERE id=?",(why,t["id"]))
-                errors[s.id]=why
+                # Never overwrite an earlier fatal class with a later quota
+                # wait on the same endpoint/day, or retry known fatal calls.
+                errors.setdefault(s.id,why)
+                hard=why!="daily_budget_exhausted" and not (historical and why in VOLATILE)
+                fatal|=hard
+                if hard and historical:
+                    return 1,{"outcome":"source_blocked","reason":why,"service_errors":errors}
                 if why in ("daily_budget_exhausted","http_429","http_401","http_403") or why.startswith("api_error_"):
                     blocked.add(s.service)
                 break
-        if session.calls>=session.cap:
-            break
-    unfinished=sum(c.execute("""SELECT count(*) FROM collection_state WHERE cycle=? AND day=? AND status<>'done'""",pair).fetchone()[0] for pair in pairs)
     if mode=="incremental":
         unfinished=c.execute("SELECT count(*) FROM collection_state WHERE status<>'done'").fetchone()[0]
-    if any(why!="daily_budget_exhausted" for why in errors.values()):
+    else:
+        unfinished=c.execute("""SELECT count(*) FROM collection_state WHERE cycle='baseline'
+                      AND day BETWEEN ? AND ? AND status<>'done'""",(start,end)).fetchone()[0]
+    if fatal:
         return 1,{"outcome":"source_blocked","incomplete_tasks":unfinished,"service_errors":errors}
+    if historical:
+        for day in sealed_unplanned_days(c,start,end):
+            plan_baseline_process(c,day)
+        if unfinished:
+            # If some primary services ran out of daily quota while a process
+            # allowance remains, spend at most the compact process slice.
+            allowance=min(session.cap, max(session.calls,min(6,max(1,session.cap//5))))
+            if allowance>session.calls and process_pause is None:
+                result,details=run_processes(session,start,end,call_ceiling=allowance,recover_volatile=True)
+                if result==1:
+                    return 1,{"outcome":"source_blocked","reason":details["reason"],"conditional_process":details}
+                volatile|=details["reason"]=="volatile_page_reset"
     if unfinished:
-        return 75,{"outcome":"checkpoint","incomplete_tasks":unfinished,"service_errors":errors}
-    # Only after the primary queries are sealed. One unresolved notice per
-    # business/day is a conditional diagnostic, never a replacement for
-    # primary collection or a claim that all process links were mirrored.
+        pause="volatile_page_reset" if historical and volatile else (
+            "run_budget_exhausted" if session.calls>=session.cap else "daily_budget_exhausted")
+        return 75,{"outcome":"checkpoint","reason":pause,"incomplete_tasks":unfinished,"service_errors":errors}
     selected_days=sorted({d for _,d in pairs})
-    for day in selected_days:
-        queue_unlinked_awards(c,day)
+    if not historical:
+        for day in selected_days:
+            if ("baseline",day) in selected:
+                plan_baseline_process(c,day)
+            else:
+                with c: queue_unlinked_awards(c,day)
     oldest=selected_days[0]
     if mode=="incremental":
         previous=c.execute("SELECT min(day) FROM process_queue WHERE status<>'done' AND day<=?",(end,)).fetchone()[0]
         if previous: oldest=min(oldest,previous)
-    prc,extra=run_processes(session,oldest,selected_days[-1])
+    prc,extra=run_processes(session,oldest,selected_days[-1],recover_volatile=historical)
     if prc==0 and mode in ("day","backfill"):
         require_range(c,start,end)
+    reason=extra["reason"]
     return prc,{"outcome":"complete" if prc==0 else ("checkpoint" if prc==75 else "source_blocked"),
-                "incomplete_tasks":0,"conditional_process":extra}
+                "reason":reason,"incomplete_tasks":0,"conditional_process":extra}
+
+def sealed_unplanned_days(c,start,end):
+    return [day for (day,) in c.execute("""SELECT s.day FROM collection_state s
+        LEFT JOIN baseline_process_plan p ON p.day=s.day
+        WHERE s.cycle='baseline' AND s.status='done' AND s.day BETWEEN ? AND ? AND p.day IS NULL
+        GROUP BY s.day HAVING count(*)=? ORDER BY s.day""",(start,end,len(STREAMS)))]
+
+def plan_baseline_process(c,day):
+    # Caller has confirmed all required primary pages for this date. Record
+    # even a zero-candidate evaluation, so silence is not 'complete'.
+    with c:
+        if c.execute("SELECT 1 FROM baseline_process_plan WHERE day=?",(day,)).fetchone():
+            return
+        queue_unlinked_awards(c,day)
+        c.execute("INSERT INTO baseline_process_plan VALUES (?,?)",(day,utc()))
 
 
 def smoke(session,day):
@@ -256,16 +331,15 @@ def smoke(session,day):
     return int(any(x["outcome"] not in ("reachable_empty","reachable_nonempty") for x in reports.values())),{"scope":"connectivity_sample_only","services":reports}
 
 def queue_unlinked_awards(c,day):
-    with c:
-        for b in BUSINESS:
-            if c.execute("SELECT 1 FROM process_queue WHERE day=? AND business=? AND reason='award_without_contract'",(day,b)).fetchone():
-                continue
-            row=c.execute("""SELECT a.notice_no,a.ordinal FROM awards a
-                    WHERE a.business=? AND a.notice_no<>'' AND substr(a.final_date,1,10)=?
-                    AND NOT EXISTS(SELECT 1 FROM contracts k WHERE k.notice_no=a.notice_no)
-                    ORDER BY a.notice_no,a.ordinal LIMIT 1""",(b,day)).fetchone()
-            if row:
-                enqueue_process(c,b,row[0],row[1] or "",day,"award_without_contract")
+    for b in BUSINESS:
+        if c.execute("SELECT 1 FROM process_queue WHERE day=? AND business=? AND reason='award_without_contract'",(day,b)).fetchone():
+            continue
+        row=c.execute("""SELECT a.notice_no,a.ordinal FROM awards a
+                WHERE a.business=? AND a.notice_no<>'' AND substr(a.final_date,1,10)=?
+                AND NOT EXISTS(SELECT 1 FROM contracts k WHERE k.notice_no<>'' AND k.notice_no=a.notice_no)
+                ORDER BY a.notice_no,a.ordinal LIMIT 1""",(b,day)).fetchone()
+        if row:
+            enqueue_process(c,b,row[0],row[1] or "",day,"award_without_contract")
 
 def enqueue_process(c,b,n,ord_,day,reason):
     if b not in BUSINESS or not n:
@@ -275,12 +349,17 @@ def enqueue_process(c,b,n,ord_,day,reason):
     return c.execute("""SELECT id FROM process_queue WHERE business=? AND notice_no=? AND ordinal=? AND day=? AND reason=?""",
                      (b,n,ord_ or "",day,reason)).fetchone()[0]
 
-def run_processes(session,start,end,only=None):
-    c=session.c; done=0; blocked=0; empty=0; err=None
+def run_processes(session,start,end,only=None,*,call_ceiling=None,recover_volatile=False):
+    c=session.c; done=0; blocked=0; empty=0; err=None; deferred=False
+    stop=session.cap if call_ceiling is None else min(call_ceiling,session.cap)
+    today=kst_day()
     todo=c.execute("""SELECT * FROM process_queue WHERE status<>'done' AND day BETWEEN ? AND ?
                     AND (? IS NULL OR id=?) ORDER BY day,id""",(start,end,only,only)).fetchall()
     for seed in todo:
-        while session.calls<session.cap:
+        if recover_volatile and seed["restart_kst_day"]==today:
+            deferred=True
+            continue
+        while session.calls<stop:
             t=c.execute("SELECT * FROM process_queue WHERE id=?",(seed["id"],)).fetchone()
             if t["status"]=="done":break
             s=process_stream(t["business"]);page=t["next_page"]
@@ -294,7 +373,10 @@ def run_processes(session,start,end,only=None):
                        (t["ordinal"] and val(r,"bidNtceOrd")!=t["ordinal"]) for r in rows):
                     raise SourceError("process_identity_mismatch")
                 with c:
-                    seen={observe(c,s,r,utc()) for r in rows}
+                    seen=set()
+                    for r in rows:
+                        projected=observe(c,s,r,utc())
+                        seen.add(r.get("g2bOriginalRowSHA256") or projected)
                     for fp in seen:
                         if c.execute("SELECT 1 FROM process_members WHERE job=? AND fp=?",(t["id"],fp)).fetchone():
                             raise SourceError("overlapping_source_pages")
@@ -305,16 +387,22 @@ def run_processes(session,start,end,only=None):
                     if status=="done":
                         c.execute("DELETE FROM process_members WHERE job=?",(t["id"],))
                         done+=1;empty+=int(total==0)
+            except Pause:
+                raise
             except SourceError as e:
                 err=e.code; blocked+=1
                 with c:
-                    if err in ("overlapping_source_pages","source_total_drift","page_count_mismatch","missing_page"):
+                    if err in VOLATILE:
                         c.execute("DELETE FROM process_members WHERE job=?",(t["id"],))
-                        c.execute("UPDATE process_queue SET next_page=1,expected=NULL,observed=0 WHERE id=?",(t["id"],))
+                        c.execute("UPDATE process_queue SET next_page=1,expected=NULL,observed=0,restart_kst_day=? WHERE id=?",(today,t["id"]))
                     c.execute("UPDATE process_queue SET status='blocked',last_error=? WHERE id=?",(err,t["id"]))
+                if recover_volatile and err in VOLATILE:
+                    deferred=True
+                    err=None
                 break
-        if err or session.calls>=session.cap: break
+        if err or session.calls>=stop: break
     left=c.execute("""SELECT count(*) FROM process_queue WHERE status<>'done' AND day BETWEEN ? AND ?
                     AND (? IS NULL OR id=?)""",(start,end,only,only)).fetchone()[0]
+    reason=err or ("volatile_page_reset" if deferred and left else "run_budget_exhausted" if left else None)
     return (1 if err and err!="daily_budget_exhausted" else 75 if left else 0),{
-        "finished":done,"returned_empty":empty,"pending":left,"blocked":blocked,"reason":err}
+        "finished":done,"returned_empty":empty,"pending":left,"blocked":blocked,"reason":reason}
