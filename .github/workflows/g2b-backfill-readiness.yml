@@ -1,0 +1,35 @@
+name: G2B one-time release readiness (storage only)
+on:
+  push:
+    branches: [main]
+    paths: [.github/g2b-backfill-readiness-request.json]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: g2b-single-writer
+  cancel-in-progress: false
+jobs:
+  release-readiness:
+    if: github.repository == 'comus93/g2b-data' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify reviewed one-time release readiness request
+        id: gate
+        env:
+          MODE: backfill-readiness
+        run: python3 -I ops/policy.py
+      - name: Verify exact source receipt and retest only the approved synthetic canary
+        if: steps.gate.outputs.run == 'true'
+        env:
+          GH_ACTIONS_READ_TOKEN: ${{ github.token }}
+          G2B_DRIVE_OAUTH: ${{ secrets.G2B_DRIVE_OAUTH }}
+          G2B_DRIVE_FOLDER_ID: ${{ secrets.G2B_DRIVE_FOLDER_ID }}
+          G2B_DRIVE_FILE_ID: ${{ secrets.G2B_DRIVE_FILE_ID }}
+          G2B_DRIVE_CANARY_ID: ${{ secrets.G2B_DRIVE_CANARY_ID }}
+        run: python3 -m ops.backfill_rollout backfill-readiness
