@@ -27,7 +27,7 @@ def ints():
     try:
         limits=json.loads(os.environ["G2B_DAILY_LIMITS_JSON"])
         budget=int(os.environ["G2B_RUN_BUDGET"])
-        if set(limits)!=set(SERVICES) or any(type(x)!=int or x<1 for x in limits.values()) or not 1<=budget<=100000:
+        if set(limits)!=set(SERVICES) or any(type(x)!=int or x<1 for x in limits.values()) or not 1<=budget<=10000:
             raise ValueError()
     except (KeyError,ValueError,TypeError): fail("set verified service-level daily allowances and per-run budget")
     return limits,budget
@@ -86,7 +86,7 @@ def preflight_slots(mode,now):
     runs=response.get("workflow_runs",[])
     if response.get("total_count",101)>100 or not any(str(x.get("id"))==run for x in runs): fail("cannot bound preflight history")
     for x in runs:
-        if str(x["id"])!=run and x.get("display_title")=="G2B ops "+mode:
+        if str(x["id"])!=run and x.get("display_title") in ("G2B ops "+mode,"G2B ops smoke-day"):
             fail("same KST-day preflight already requested; no repeated key consumption")
 
 def prop(d,k,v):
@@ -123,11 +123,11 @@ def execute(mode,path,now,slot):
     if mode not in MODES: fail("invalid operator mode")
     if (os.getenv("GITHUB_REPOSITORY")!="comus93/g2b-data" or os.getenv("GITHUB_REF")!="refs/heads/main"
             or os.getenv("GITHUB_RUN_ATTEMPT")!="1" or not re.fullmatch(r"[a-f0-9]{40}",os.getenv("GITHUB_SHA",""))
-            or os.getenv("G2B_RELEASE_SHA")!=os.environ["GITHUB_SHA"]):
+            or os.getenv("G2B_CHECKED_HEAD")!=os.environ["GITHUB_SHA"] or not re.fullmatch(r"[a-f0-9]{40}",os.getenv("G2B_RELEASE_SHA",""))):
         fail("run from independently reviewed main SHA only; reruns disabled")
     event=os.getenv("GITHUB_EVENT_NAME")
     if event=="schedule" and (mode!="incremental" or not enabled("G2B_SCHEDULE_ENABLED")): fail("schedule is not enabled")
-    if event not in ("schedule","workflow_dispatch"): fail("unsupported event")
+    if event not in ("schedule","workflow_dispatch","push") or (event=="push" and mode not in LIVE): fail("unsupported event")
     if mode in LIVE or mode in ("backfill","incremental"):
         if (now.replace(hour=23,minute=59,second=59)-now)<timedelta(minutes=65):
             fail("too close to KST midnight for a bounded quota day")
@@ -136,7 +136,7 @@ def execute(mode,path,now,slot):
         except (ValueError,KeyError): fail("set preflight budget reservation")
         if not 5<=pre<=100000: fail("invalid preflight ceiling")
     if mode in LIVE:
-        if not enabled("G2B_PREFLIGHT_ENABLED") or event!="workflow_dispatch": fail("live preflight not enabled")
+        if not enabled("G2B_PREFLIGHT_ENABLED") or event not in ("workflow_dispatch","push"): fail("live preflight not enabled")
         preflight_slots(mode,now)
         n=5 if mode=="smoke" else min(pre,run)
         if min(limits.values())<pre+5: fail("preflight allowance exceeds daily per-service cap")
@@ -153,8 +153,8 @@ def execute(mode,path,now,slot):
         for role in ("canary","live"): Drive.from_env(role).initialize(path)
         print("App-created SQLite targets ready; owner must move both into configured private folder.")
         return
-    canary=Drive.from_env("canary"); cm=canary.meta();canary.check(cm)
     if mode=="canary":
+        canary=Drive.from_env("canary"); cm=canary.meta();canary.check(cm)
         canary.download(path,cm)
         with sqlite3.connect(path) as db:
             db.execute("CREATE TABLE IF NOT EXISTS test_probe(k INTEGER)")
@@ -163,20 +163,21 @@ def execute(mode,path,now,slot):
         canary.download(path,cm2,rid=cm["headRevisionId"])
         restored=canary.publish(path,cm2)
         if restored.get("md5Checksum")!=cm.get("md5Checksum"): fail("canary restore mismatch")
-        prop(canary,"testedSha",os.environ["GITHUB_SHA"])
+        d=Drive.from_env("live"); d.check(d.meta())
+        prop(d,"testedSha",os.environ["G2B_RELEASE_SHA"])
         print("Private canary update, head re-read, pinned revision restore and hash verified.")
         return
-    if cm.get("appProperties",{}).get("testedSha")!=os.environ["GITHUB_SHA"]:
+    d=Drive.from_env("live"); original=d.meta();d.check(original)
+    if original.get("appProperties",{}).get("testedSha")!=os.environ["G2B_RELEASE_SHA"]:
         fail("run canary against this reviewed release first")
-    d=Drive.from_env("live"); original=d.meta();d.download(path,original)
     if mode=="rollback":
-        pins=original.get("appProperties",{}).get("managedPins","").split(",")
-        if not (pins[-1] and original["headRevisionId"]==os.getenv("G2B_EXPECT_HEAD")):
-            fail("rollback requires exact current head secret and prior app-managed pin")
-        d.download(path,original,rid=pins[-1])
-        prop(d,"baselineReady","false"); d.publish(path,original)
-        print("Restored most recent app-managed pinned revision; baseline must be revalidated.")
+        if not os.getenv("G2B_EXPECT_HEAD") or os.environ["G2B_EXPECT_HEAD"]!=original.get("headRevisionId"):
+            fail("confirm current Drive revision in private G2B_EXPECT_HEAD before recovery")
+        prop(d,"baselineReady","false"); d.restore(path,original,os.environ["G2B_EXPECT_HEAD"])
+        print("Restored known-good pinned revision; baseline must be revalidated.")
         return
+    if original.get("appProperties",{}).get("pendingGood"): fail("unfinished publish; recover before collection")
+    d.download(path,original)
     if not enabled("G2B_DAY_ACCEPTED"): fail("5-service and complete-day data/coverage must be independently accepted")
     if mode=="incremental" and original.get("appProperties",{}).get("baselineReady")!="true":
         fail("validated 90-day initial baseline required")
