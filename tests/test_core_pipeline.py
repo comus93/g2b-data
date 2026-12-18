@@ -179,5 +179,16 @@ class Core(unittest.TestCase):
         sess.request(s,DAY,3)
         self.assertEqual(len(f.calls),3);verify(self.c)
 
+    def test_contact_only_change_in_audit_not_business_revision(self):
+        s=stream("bid");r={"bidNtceNo":"SYN-P","bidNtceNm":"SYN","personOfclNm":"hidden-A"}
+        with self.c:
+            observe(self.c,s,projection(r),"t1")
+            observe(self.c,s,projection(dict(r,personOfclNm="hidden-B")),"t2")
+        self.assertEqual(self.c.execute("SELECT count(*) FROM source_records").fetchone()[0],1)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM observed_transitions").fetchone()[0],1)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM source_fingerprints").fetchone()[0],2)
+        saved=self.c.execute("SELECT raw_json FROM source_records").fetchone()[0]
+        self.assertNotIn("hidden-",saved); self.assertNotIn("g2bOriginalRowSHA256",saved)
+
 if __name__=="__main__":
     unittest.main()

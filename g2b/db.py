@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS source_records(
  first_seen_utc TEXT NOT NULL, last_seen_utc TEXT NOT NULL, raw_json TEXT NOT NULL,
  UNIQUE(stream,version_hash));
 CREATE INDEX IF NOT EXISTS source_entity ON source_records(stream,entity_key);
+CREATE TABLE IF NOT EXISTS source_fingerprints(
+ src INTEGER NOT NULL REFERENCES source_records, original_json_sha256 TEXT NOT NULL,
+ first_seen_utc TEXT NOT NULL,last_seen_utc TEXT NOT NULL,upstream_commit TEXT NOT NULL,
+ transform TEXT NOT NULL, PRIMARY KEY(src,original_json_sha256,transform));
 CREATE TABLE IF NOT EXISTS observed_heads(
  stream TEXT NOT NULL,entity_key TEXT NOT NULL,latest_src INTEGER NOT NULL REFERENCES source_records, PRIMARY KEY(stream,entity_key));
 CREATE TABLE IF NOT EXISTS observed_transitions(
@@ -113,16 +117,16 @@ def connect(path):
     c.execute("PRAGMA foreign_keys=ON")
     c.execute("PRAGMA busy_timeout=5000")
     v=c.execute("PRAGMA user_version").fetchone()[0]
-    if v not in (0, 1, 2):
+    if v not in (0, 1, 2, 3):
         raise SourceError("unknown_schema_version")
     if c.execute("PRAGMA user_version").fetchone()[0] == 0:
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
             raise SourceError("not_g2b_database")
-        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=2; COMMIT;")
-    elif v==1:
+        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=3; COMMIT;")
+    elif v in (1,2):
         # New structures are additive. Do not invent transitions/quality metrics
         # for pages checked before the migration.
-        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=2; COMMIT;")
+        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=3; COMMIT;")
     return c
 
 def ident(stream, row):
@@ -142,6 +146,11 @@ def ident(stream, row):
 
 def observe(c, s, row, stamp):
     k,b = s.kind,s.business
+    row=dict(row)
+    source_hash=row.pop("g2bOriginalRowSHA256",None)
+    if source_hash is not None and (not isinstance(source_hash,str) or len(source_hash)!=64 or
+            any(c not in "0123456789abcdef" for c in source_hash)):
+        raise SourceError("invalid_source_fingerprint")
     h = digest(row)
     ek = encode(ident(s,row))
     c.execute("""INSERT INTO source_records
@@ -149,6 +158,10 @@ def observe(c, s, row, stamp):
       VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(stream,version_hash) DO UPDATE SET last_seen_utc=excluded.last_seen_utc""",
       (s.id,ek,h,val(row,"rgstDt"),val(row,"dltDt","chgDt"),stamp,stamp,encode(row)))
     src=c.execute("SELECT id FROM source_records WHERE stream=? AND version_hash=?",(s.id,h)).fetchone()[0]
+    if source_hash:
+        c.execute("""INSERT INTO source_fingerprints VALUES (?,?,?,?,?,?) ON CONFLICT(src,original_json_sha256,transform)
+                   DO UPDATE SET last_seen_utc=excluded.last_seen_utc""",
+                  (src,source_hash,stamp,stamp,"f669520323672de7303afdb877614f083434f2ce","g2b-org-v1"))
     head=c.execute("SELECT latest_src FROM observed_heads WHERE stream=? AND entity_key=?",(s.id,ek)).fetchone()
     if head is None or head[0]!=src:
         c.execute("INSERT INTO observed_transitions(src,prior_src,observed_utc) VALUES (?,?,?)",(src,head[0] if head else None,stamp))

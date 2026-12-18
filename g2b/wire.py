@@ -3,6 +3,8 @@ Project the *official* aggregate contract fields before upstream drops them. Pri
 JSON is a contact-minimized source representation, not a byte-exact archive.
 """
 import re
+import json
+import hashlib
 from .streams import BUSINESS
 
 class SourceError(Exception):
@@ -80,7 +82,11 @@ def agencies(raw):
 
 def projection(row):
     from sionlab_procurement.client import scrub
-    result = scrub(row)
+    original=json.dumps(row,sort_keys=True,ensure_ascii=False,separators=(",",":"),allow_nan=False)
+    result = {k:v for k,v in scrub(row).items() if not k.startswith("g2b")}
+    # This is a canonical JSON value fingerprint, NOT an HTTP wire-byte hash.
+    # Hand it to the private provenance ledger separately from business content.
+    result["g2bOriginalRowSHA256"]=hashlib.sha256(original.encode("utf-8")).hexdigest()
     for k in list(result):
         if k.lower().endswith(("adrs", "addr", "address")) or k.lower() in {"crdtrnm", "mkrnm"}:
             del result[k]
