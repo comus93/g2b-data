@@ -9,6 +9,7 @@ import re
 import sqlite3
 import tempfile
 from pathlib import Path
+from time import perf_counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -69,6 +70,7 @@ class Drive:
         self.name = "g2b.db" if role == "live" else "g2b-canary.sqlite"
         self.base = API+"/"+self.id
         self.net = build_opener(NoRedirect())
+        self.transfer_metrics = None
 
     @classmethod
     def from_env(cls, role):
@@ -156,6 +158,7 @@ class Drive:
         return self.request("GET",self.base+"/revisions/"+opaque(rid),params={"fields":REV})[2]
 
     def download(self, path, m, rid=None):
+        started=perf_counter()
         self.check(m)
         which=self.rev(rid) if rid else m
         if rid and not which.get("keepForever"): raise Problem("only pinned rollback revisions accepted")
@@ -164,8 +167,14 @@ class Drive:
         if dig(path)!=which.get("md5Checksum") or os.path.getsize(path)!=int(which.get("size",-1)):
             raise Problem("download checksum/size mismatch")
         sqlite_ok(path)
+        self.measure_transfer("download",path,started)
+
+    def measure_transfer(self,name,path,started):
+        if self.transfer_metrics is not None:
+            self.transfer_metrics.append({"kind":name,"bytes":os.path.getsize(path),"elapsed_ms":round((perf_counter()-started)*1000)})
 
     def upload(self,path,*,create=False):
+        started=perf_counter()
         total=os.path.getsize(path)
         meta=({"id":self.id,"name":self.name,"mimeType":"application/x-sqlite3",
                "parents":[self.parent],"appProperties":{"collector":TAG,"role":self.role}} if create else {})
@@ -184,6 +193,7 @@ class Drive:
                     raise Problem("unexpected incomplete chunk acknowledgment")
                 if end==total-1 and st not in (200,201):
                     raise Problem("upload is not committed")
+        self.measure_transfer("upload",path,started)
 
     def bootstrap_target(self,path):
         # An existing file is admissible only as an exact, read-only pristine target.
