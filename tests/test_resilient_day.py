@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from ops.drive import Problem
-from ops.resilient_day import CAP,DAY,PRIOR,RETRIES,SECONDS,SOURCE,SPENT,WORKFLOW,day_bounds,full_day,history
+from ops.resilient_day import CAP,DAY,PRIOR,RETRIES,SECONDS,SOURCE,SPENT,WORKFLOW,day_bounds,full_day,history,safe_child
 from test_source_retry import Fake
 
 class DayRecovery(unittest.TestCase):
@@ -71,6 +71,37 @@ class DayRecovery(unittest.TestCase):
                 ])
             self.assertEqual(day_bounds(p),{"primary_streams_total":26,"known_source_totals":4,
                 "verified_streams":0,"minimum_primary_calls_for_day":168})
+
+    def test_retry_count_only_exact_safe_types_and_no_raw_text(self):
+        s=safe_child({"transport_retries":2,"reason":"network_timeout",
+                      "transport_retry_reasons":{"network_timeout":1,"connection_reset":1}})
+        self.assertEqual(s["extra_transport_attempts"],2)
+        self.assertEqual(s["admitted_retry_types"],{"network_timeout":1,"connection_reset":1})
+        o=safe_child({"transport_retries":3,"reason":"provider private payload",
+                      "transport_retry_reasons":{"garbage external URL":3}})
+        self.assertEqual(o["extra_transport_attempts"],3)
+        self.assertIsNone(o["admitted_retry_types"])
+        self.assertNotIn("provider private payload",json.dumps(o))
+        self.assertIsNone(safe_child({"transport_retries":9})["extra_transport_attempts"])
+
+    def test_done_requires_child_attempt_count_equal_sqlite(self):
+        def proc(cmd,**k):
+            with sqlite3.connect(cmd[cmd.index("--db")+1]) as db:
+                db.execute("CREATE TABLE quota_usage(kst_day,service,attempts)")
+                db.execute("INSERT INTO quota_usage VALUES(?,?,?)",(DAY.isoformat(),"bids",2))
+            return type("Child",(),{"returncode":0,"stdout":b'{"attempted_calls":2,"transport_retries":1}'})()
+        with patch.dict(os.environ,{"DATA_GO_KR_API_KEY":"fake"},clear=True), \
+             patch("ops.resilient_day.subprocess.run",side_effect=proc), \
+             patch("ops.resilient_day.print_day",return_value=True),redirect_stdout(StringIO()) as out:
+            full_day()
+        self.assertIn("Verified Dec17",out.getvalue())
+        def inconsistent(cmd,**k):
+            r=proc(cmd,**k); r.stdout=b'{"attempted_calls":3,"transport_retries":1}';return r
+        with patch.dict(os.environ,{"DATA_GO_KR_API_KEY":"fake"},clear=True), \
+             patch("ops.resilient_day.subprocess.run",side_effect=inconsistent), \
+             patch("ops.resilient_day.print_day",return_value=True),redirect_stdout(StringIO()), \
+             self.assertRaisesRegex(Problem,"ledger"):
+            full_day()
 
     def test_drive_config_fails_before_paging(self):
         with patch.dict(os.environ,{"G2B_DRIVE_FILE_ID":"fake"},clear=True), \
