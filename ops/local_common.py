@@ -15,7 +15,7 @@ ROOT=Path("/mnt/d/Workspace/db/g2b-data")
 RELEASE_BASE=Path("/mnt/c/Users/comus/AppData/Local/g2b-data/local-two-month-private/releases")
 START="2026-10-18"
 END="2026-12-17"
-DAY=END
+DAY="2026-12-10"
 DAYS=61
 SERVICES=("bids","awards","contracts","standard","process")
 KST=timezone(timedelta(hours=9))
@@ -24,8 +24,8 @@ SEAL="range-verified.json"
 DAY_SEAL="day-verified.json"
 PILOT_SEAL="pilot-verified.json"
 OLD_DATE="2026-12-18"
-KNOWN_OLD={"bids":6,"awards":2,"contracts":2,"standard":2,"process":1}
-MIN_GUARD=128*1024**2
+KNOWN_OLD={"bids":20,"awards":15,"contracts":45,"standard":34,"process":3}
+MIN_GUARD=200*1024**3
 MAX_TIME=3600
 SAFE_STATUS={"complete","checkpoint","source_blocked","operator_backpressure","run_budget_exhausted",
  "daily_budget_exhausted","transport_circuit_open","run_time_limit","workspace_byte_limit",
