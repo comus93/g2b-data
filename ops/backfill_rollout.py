@@ -1,7 +1,7 @@
 """Dedicated, holder-only release readiness and one bounded historical checkpoint.
 Never downloads, lists, or reports other user files. No raw rows, IDs or hashes in logs.
 """
-from datetime import datetime, time, timezone
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -12,11 +12,9 @@ import subprocess
 import sys
 import tempfile
 from time import perf_counter
-from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import Request
-from .drive import Drive, NoRedirect, Problem, dig, sqlite_ok, build_opener
+from .drive import Drive, Problem, dig, sqlite_ok
 from .run import END, KST, SERVICES, START, account, counts, counters, enabled, fail, reserve
+from .source_receipts import KST_RECEIPT_DAY, POLICY_CAP, PROBE_ID, permit_first, verify_source_receipts
 
 ABS_BYTES=512*1024*1024
 GROWTH_BYTES=64*1024*1024
@@ -24,78 +22,10 @@ DISK_RESERVE=2*1024*1024*1024
 CALL_BUDGET=40
 RUN_SECONDS=900
 SYNC_DEADLINE_SECONDS=1200
-TOUCH_LIMITS=dict.fromkeys(SERVICES,120)
-NAMES={"G2B ops smoke","G2B ops day-check","G2B ops smoke-day"}
-STATES={"completed","queued","in_progress","requested","waiting","pending"}
 ROLLOUT=("backfill-readiness","first-backfill")
 SUMMARY_KEYS=("dates_planned","dates_complete","streams_planned","streams_complete",
               "streams_pending","remaining_pages_lower_bound","streams_unknown_pages",
               "process_planned","process_complete","process_pending","received_pages","received_rows","process_pages")
-
-def parsed_utc(text):
-    value=datetime.fromisoformat(text)
-    if value.tzinfo is None: fail("GitHub run history timestamp is not absolute")
-    return value.astimezone(timezone.utc)
-
-def source_evidence(*, opener=None):
-    source=os.getenv("G2B_SOURCE_PREFLIGHT_RUN_ID","")
-    token=os.getenv("GH_ACTIONS_READ_TOKEN")
-    if not re.fullmatch(r"[0-9]{1,16}",source) or not token:
-        fail("exact source validation run proof unavailable")
-    req=Request("https://api.github.com/repos/comus93/g2b-data/actions/runs/"+source,
-                headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json"})
-    try:
-        with (opener or build_opener(NoRedirect())).open(req,timeout=25) as r:
-            body=r.read(1024*1024+1)
-        if len(body)>1024*1024: fail("source run proof exceeds safe receipt limit")
-        doc=json.loads(body)
-        if not (doc["id"]==int(source) and doc["event"]=="push" and doc["head_branch"]=="main"
-                and doc["name"]=="G2B private collector operations" and doc["display_title"]=="G2B ops smoke-day"
-                and doc["status"]=="completed" and doc["conclusion"]=="success"
-                and parsed_utc(doc["run_started_at"]).astimezone(KST).date().isoformat()==os.environ["G2B_SOURCE_PREFLIGHT_KST_DAY"]):
-            fail("approved source run does not match actual whole-day acceptance record")
-    except (HTTPError,OSError,ValueError,KeyError,TypeError):
-        fail("could not confirm the exact completed source validation run")
-    print("Exact independently accepted whole-day Actions run verified.",flush=True)
-
-def no_overlap(now, *, opener=None):
-    mid=datetime.combine(now.date(),time.min,KST).astimezone(timezone.utc)
-    auth=os.environ.get("GH_ACTIONS_READ_TOKEN")
-    if not auth: fail("Actions history authorization missing; no provider calls allowed")
-    file=Path(".github/g2b-read-request.json")
-    if file.exists():
-        obj=json.loads(file.read_text())
-        if type(obj) is not dict or not isinstance(obj.get("kst_day"),str):
-            fail("cannot verify dated preflight request")
-        if obj["kst_day"]>=now.date().isoformat():
-            fail("an API preflight request is already dated today or later")
-    # Public GitHub Actions history. The GitHub ephemeral token has read-only Actions access.
-    url="https://api.github.com/repos/comus93/g2b-data/actions/workflows/g2b-ops.yml/runs?"+urlencode(
-         {"branch":"main","per_page":100})
-    q=Request(url,headers={"Authorization":"Bearer "+auth,"Accept":"application/vnd.github+json"})
-    try:
-        with (opener or build_opener(NoRedirect())).open(q,timeout=25) as r:
-            blob=r.read(2*1024*1024+1)
-        if len(blob)>2*1024*1024: fail("Actions history exceeds safe receipt limit")
-        payload=json.loads(blob)
-        rows=payload["workflow_runs"]
-        if type(rows) is not list or type(payload["total_count"]) is not int or payload["total_count"]!=len(rows) or len(rows)>=100:
-            fail("Actions history incomplete")
-    except (HTTPError,OSError,ValueError,KeyError,TypeError):
-        fail("could not prove source preflight exclusion from Actions history")
-    # Check all admitted main runs so even an older stale queued read run blocks.
-    for row in rows:
-        title=row.get("display_title")
-        status=row.get("status")
-        event=row.get("event")
-        if not isinstance(title,str) or status not in STATES:
-            fail("unrecognized workflow run history shape")
-        if event=="push" and title!="G2B ops smoke-day":
-            fail("unfamiliar authenticated push history")
-        if title in NAMES:
-            if status!="completed" or any(parsed_utc(row[k])>=mid for k in ("updated_at","created_at","run_started_at")):
-                fail("pending or overlapping API preflight in the current KST quota day")
-    print("KST read-only provider preflight excluded from this quota day; no parallel writer.",flush=True)
 
 def mark(tag,start,**nums):
     print(json.dumps({"stage":tag,"elapsed_ms":round((perf_counter()-start)*1000),**nums},sort_keys=True),flush=True)
@@ -112,8 +42,9 @@ def main_gate(mode,now):
                                                "BACKFILL_ENABLED","SCHEDULE_ENABLED"))):
         fail("reviewed and isolated first backfill rollout gate refused this action")
     accepted_day=datetime.fromisoformat(os.environ.get("G2B_SOURCE_PREFLIGHT_KST_DAY","")).date()
-    if accepted_day>now.date() or (mode=="first-backfill" and accepted_day>=now.date()):
-        fail("collection forbidden on accepted read-only preflight KST date")
+    if (accepted_day.isoformat()!=KST_RECEIPT_DAY or accepted_day>now.date()
+            or os.environ.get("G2B_SOURCE_PREFLIGHT_RUN_ID")!=str(PROBE_ID)):
+        fail("reviewed r05 connectivity receipt or KST date is not exactly pinned")
     if mode=="backfill-readiness" and os.getenv("DATA_GO_KR_API_KEY"):
         fail("readiness cannot access procurement credentials")
     if mode=="first-backfill" and (now.replace(hour=23,minute=59,second=59)-now).total_seconds()<1800:
@@ -203,8 +134,11 @@ def accepted_counts(report):
          if k in report and type(report[k]) is int and 0<=report[k]<=10**12}
     return out
 
-def bounded_initial(path,now):
-    no_overlap(now)
+def bounded_initial(path,now,receipt):
+    spent=permit_first(now,receipt)
+    service_limits={k:POLICY_CAP-spent[k] for k in SERVICES}
+    if not any(service_limits.values()) or min(service_limits.values())<0:
+        fail("no safe current-day provider headroom")
     st=perf_counter()
     d=Drive.from_env("live")
     d.check_folder()
@@ -219,12 +153,11 @@ def bounded_initial(path,now):
     pristine(d,path,m)
     original_bytes=path.stat().st_size
     mark("canonical_download_checked",t,bytes=path.stat().st_size,sqlite_integrity=True)
-    if json.loads(os.environ["G2B_DAILY_LIMITS_JSON"])!=TOUCH_LIMITS:
-        fail("initial historical slice restricted to 120 daily attempts per service")
     day=now.date().isoformat()
     t=perf_counter()
-    n,old,actual,base=reserve(d,m,path,day,TOUCH_LIMITS,CALL_BUDGET,0)
-    mark("daily_quota_reserved",t,run_call_cap=n,per_job_cap=20,per_service_cap=120)
+    n,old,actual,base=reserve(d,m,path,day,service_limits,CALL_BUDGET,0)
+    mark("daily_quota_reserved",t,run_call_cap=n,per_job_cap=20,cumulative_per_service_cap=POLICY_CAP,
+         validated_prior_service_attempts=spent,new_service_effective_caps=actual)
     os.environ["G2B_EFFECTIVE_DAILY_LIMITS_JSON"]=json.dumps(actual)
     try:
         status,result=command(path,["backfill","--start",START,"--end",END,"--budget","20","--run-budget",str(n),
@@ -278,12 +211,12 @@ def main():
     mode=sys.argv[1]
     now=datetime.now(KST)
     main_gate(mode,now)
-    source_evidence()
+    exact=verify_source_receipts(json.loads(os.environ["G2B_SOURCE_DAY_RECEIPT_JSON"]))
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as temp:
         path=Path(temp)/"g2b.db"
         if mode=="backfill-readiness": ready(path)
-        elif mode=="first-backfill": bounded_initial(path,now)
+        elif mode=="first-backfill": bounded_initial(path,now,exact)
 if __name__=="__main__":
     try: main()
     except Problem as e: sys.exit("Rollout stopped: "+str(e))
