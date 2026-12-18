@@ -56,6 +56,7 @@ def lcheck(path,kind=None):
         if p!=path and not stat.S_ISDIR(m):deny("approved parent is not a directory")
     if ((kind=="file" and not stat.S_ISREG(m)) or (kind=="dir" and not stat.S_ISDIR(m))):
         deny("configured object has wrong type")
+    if kind=="file" and path.lstat().st_nlink!=1:deny("hard-linked sensitive file is not permitted")
     if path.resolve(strict=True)!=path:deny("approved path resolves outside its fixed location")
     return path
 
@@ -97,9 +98,10 @@ def atomic_json(path,data):
     try:
         with os.fdopen(fd,"w",encoding="utf-8",newline="\n") as f:
             json.dump(data,f,sort_keys=True,separators=(",",":")); f.write("\n");f.flush();os.fsync(f.fileno())
-        # Exclusive destination claim; caller holds both applicable writer guards.
-        if path.exists() or path.is_symlink():deny("sealed receipt destination was taken")
-        os.replace(temp,path)
+        # Same-volume link is exclusive and publishes fully fsynced bytes
+        # without replacing an unrelated path. The temporary alias is removed.
+        os.link(temp,path,follow_symlinks=False)
+        os.unlink(temp)
         with contextlib.suppress(OSError):
             d=os.open(path.parent,os.O_RDONLY|getattr(os,"O_DIRECTORY",0))
             try: os.fsync(d)
@@ -119,6 +121,7 @@ def workspace_bytes(root):
                     or (not stat.S_ISREG(s.st_mode) and not stat.S_ISDIR(s.st_mode))):
                 deny("foreign mount, junction, symlink, or special file in private workspace")
             if stat.S_ISREG(s.st_mode):
+                if s.st_nlink!=1:deny("unexpected hard link in private workspace")
                 # Conservative logical count, even for sparse or compressed files.
                 total+=s.st_size
     return total
