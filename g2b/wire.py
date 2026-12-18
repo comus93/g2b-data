@@ -190,6 +190,7 @@ class Wire:
                     raise  # upstream safe HTTP status parser
                 except OSError as exc:
                     code=transport_reason(exc)
+                    probe["typed_native_failure"]=code
                     return failure(code)
                 finally:
                     probe["wire_ms"]=(monotonic_ns()-start)//1_000_000
@@ -225,6 +226,9 @@ class Wire:
         ans = self.client.request(svc, op, query)
         if not ans["ok"]:
             why=native_reason(ans.get("reason"))
+            if why in {"connection_reset","network_timeout"} and self.diagnostic.get("typed_native_failure")!=why:
+                # A provider payload cannot present itself as a socket exception.
+                why="upstream_error_unspecified"
             self.diagnostic["stage"]=("native_https" if why in NETWORK_ERRORS or HTTP_ERROR.fullmatch(why)
               else "response_decode" if why in DECODE_ERRORS else "response_validate")
             raise SourceError(why)

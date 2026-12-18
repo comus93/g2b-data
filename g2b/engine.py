@@ -13,6 +13,9 @@ KST = ZoneInfo("Asia/Seoul")
 SERVICES = ("awards","contracts","standard","bids","process")
 RETRYABLE_TRANSPORT = frozenset({"connection_reset","network_timeout"})
 
+class FairTimePause(SourceError):
+    pass
+
 def limits(text):
     if not text:
         return dict.fromkeys(SERVICES,20)
@@ -25,23 +28,40 @@ def limits(text):
     return v
 
 class Session:
-    def __init__(self,c,wire,mode,per_job,per_run,daily,fail_fast=False,transport_retries=0):
+    def __init__(self,c,wire,mode,per_job,per_run,daily,fail_fast=False,transport_retries=0,fair_source=False,fair_max_seconds=None):
         if not 1<=per_job<=20 or not 1<=per_run<=10000:
             raise ValueError("invalid_call_budget")
         if type(transport_retries) is not int or not 0<=transport_retries<=8 or (
                 transport_retries and (mode!="day" or not fail_fast)):
             raise ValueError("invalid_transport_retry_policy")
+        if fair_source and (mode!="day" or not fail_fast):
+            raise ValueError("invalid_fair_source_policy")
+        if fair_max_seconds is not None and (not fair_source or not 1<=fair_max_seconds<=1100):
+            raise ValueError("invalid_fair_time_budget")
+        self.fair_deadline_ns=None if fair_max_seconds is None else monotonic_ns()+fair_max_seconds*1_000_000_000
         self.c,self.wire,self.jobcap,self.cap,self.daily=c,wire,per_job,per_run,daily
         self.calls=0
         self.fail_fast=bool(fail_fast)
         self.retry_cap=transport_retries
         self.transport_retries=0
         self.transport_retry_reasons={}
+        self.fair_source=bool(fair_source)
+        self.service_circuits={}
+        self.service_attempts=dict.fromkeys(SERVICES,0)
         with c:
             self.id=c.execute("INSERT INTO collection_runs(mode,started_utc,status) VALUES (?,?,'running')",
                 (mode,utc())).lastrowid
 
+    def pause_service(self,s,reason):
+        if not self.fair_source or reason not in RETRYABLE_TRANSPORT:
+            return False
+        # Circuit lifetime is this run, not a license for automatic replay.
+        self.service_circuits.setdefault(s.service,reason)
+        return True
+
     def request(self,s,day,page=1,size=100,identifier=None,cycle=""):
+        if s.service in self.service_circuits:
+            raise SourceError("transport_circuit_open")
         try:
             return self._request_once(s,day,page,size,identifier,cycle)
         except SourceError as err:
@@ -53,6 +73,8 @@ class Session:
             return self._request_once(s,day,page,size,identifier,cycle,retry_reason=err.code)
 
     def _request_once(self,s,day,page,size,identifier,cycle,*,retry_reason=None):
+        if self.fair_deadline_ns is not None and monotonic_ns()>=self.fair_deadline_ns:
+            raise FairTimePause("run_time_limit")
         if self.calls>=self.cap:
             raise SourceError("run_budget_exhausted")
         now=datetime.now(KST).date().isoformat()
@@ -75,6 +97,7 @@ class Session:
                 raise SourceError("job_budget_exhausted")
             self.c.execute("UPDATE collection_runs SET calls=calls+1 WHERE id=?",(self.id,))
         self.calls+=1                         # reserve BEFORE the request, even on HTTP failure
+        self.service_attempts[s.service]+=1
         if retry_reason is not None:
             self.transport_retries+=1
             self.transport_retry_reasons[retry_reason]=self.transport_retry_reasons.get(retry_reason,0)+1
@@ -160,6 +183,13 @@ def invalidate_window(c,t,reason):
                   reason=?,restarts=restarts+1 WHERE id=?""",(reason,t["id"]))
 
 def collect(session,mode,start,end,as_of=None,reconcile=False):
+    if session.fair_source:
+        if mode!="day" or start!=end:
+            raise ValueError("fair_source_requires_exact_day")
+        try:
+            return collect_fair_day(session,start)
+        except FairTimePause:
+            return 75,{"outcome":"checkpoint","reason":"run_time_limit"}
     c=session.c
     pairs=plan(c,mode,start,end,as_of,reconcile)
     selected=set(pairs)
@@ -306,12 +336,13 @@ def enqueue_process(c,b,n,ord_,day,reason):
     return c.execute("""SELECT id FROM process_queue WHERE business=? AND notice_no=? AND ordinal=? AND day=? AND reason=?""",
                      (b,n,ord_ or "",day,reason)).fetchone()[0]
 
-def run_processes(session,start,end,only=None):
+def run_processes(session,start,end,only=None,*,call_ceiling=None):
     c=session.c; done=0; blocked=0; empty=0; err=None
+    turn=min(session.cap,call_ceiling) if call_ceiling is not None else session.cap
     todo=c.execute("""SELECT * FROM process_queue WHERE status<>'done' AND day BETWEEN ? AND ?
                     AND (? IS NULL OR id=?) ORDER BY day,id""",(start,end,only,only)).fetchall()
     for seed in todo:
-        while session.calls<session.cap:
+        while session.calls<turn:
             t=c.execute("SELECT * FROM process_queue WHERE id=?",(seed["id"],)).fetchone()
             if t["status"]=="done":break
             s=process_stream(t["business"]);page=t["next_page"]
@@ -336,6 +367,8 @@ def run_processes(session,start,end,only=None):
                     if status=="done":
                         c.execute("DELETE FROM process_members WHERE job=?",(t["id"],))
                         done+=1;empty+=int(total==0)
+            except FairTimePause:
+                raise
             except SourceError as e:
                 err=e.code; blocked+=1
                 with c:
@@ -343,9 +376,95 @@ def run_processes(session,start,end,only=None):
                         c.execute("DELETE FROM process_members WHERE job=?",(t["id"],))
                         c.execute("UPDATE process_queue SET next_page=1,expected=NULL,observed=0 WHERE id=?",(t["id"],))
                     c.execute("UPDATE process_queue SET status='blocked',last_error=? WHERE id=?",(err,t["id"]))
+                if session.pause_service(s,err):
+                    err="transport_circuit_open"
                 break
-        if err or session.calls>=session.cap: break
+        if err or session.calls>=turn: break
     left=c.execute("""SELECT count(*) FROM process_queue WHERE status<>'done' AND day BETWEEN ? AND ?
                     AND (? IS NULL OR id=?)""",(start,end,only,only)).fetchone()[0]
-    return (1 if err and err!="daily_budget_exhausted" else 75 if left else 0),{
+    fatal=bool(err and err!="transport_circuit_open" and (session.fair_source or err!="daily_budget_exhausted"))
+    return (1 if fatal else 75 if left else 0),{
         "finished":done,"returned_empty":empty,"pending":left,"blocked":blocked,"reason":err}
+
+
+def fair_snapshot(c,day):
+    remaining=dict.fromkeys(SERVICES,0)
+    for key,n in c.execute("""SELECT stream,count(*) FROM collection_state
+            WHERE cycle='baseline' AND day=? AND status<>'done' GROUP BY stream""",(day,)):
+        remaining[STREAMS[key].service]+=n
+    remaining["process"],process_pages=c.execute("""SELECT
+          coalesce(sum(status<>'done'),0),coalesce(sum(next_page-1),0)
+          FROM process_queue WHERE day=?""",(day,)).fetchone()
+    pages,rows=c.execute("""SELECT count(*),coalesce(sum(r.count),0)
+          FROM page_receipts r JOIN collection_state s ON r.task=s.id
+          WHERE s.cycle='baseline' AND s.day=?""",(day,)).fetchone()
+    return {"remaining_streams":remaining,"received_pages":pages,"received_rows":rows,"process_pages":process_pages}
+
+
+def collect_fair_day(session,day):
+    """One completed date. Each service gets at most one page-shard per round."""
+    c=session.c
+    plan(c,"day",day,day)
+    order=("bids","awards","contracts","standard")
+    by_service={s:[] for s in order}
+    for i,key in c.execute("""SELECT id,stream FROM collection_state WHERE cycle='baseline'
+                             AND day=? AND status<>'done' ORDER BY day,id""",(day,)):
+        by_service[STREAMS[key].service].append(i)
+    positions=dict.fromkeys(order,0)
+    errors={}
+    last_process=None
+    observed_award_calls=-1
+    while session.calls<session.cap:
+        before=session.calls
+        for svc in order:
+            if svc in session.service_circuits or session.calls>=session.cap:
+                continue
+            ids=by_service[svc]
+            while positions[svc]<len(ids):
+                tid=ids[positions[svc]]
+                t=c.execute("SELECT * FROM collection_state WHERE id=?",(tid,)).fetchone()
+                if t["status"]!="done":
+                    break
+                positions[svc]+=1
+            if positions[svc]==len(ids):
+                continue
+            s=STREAMS[t["stream"]]
+            stop=((t["next_page"]-1)//session.jobcap+1)*session.jobcap
+            while t["next_page"]<=stop and t["status"]!="done" and session.calls<session.cap:
+                try:
+                    total,rows=session.request(s,day,t["next_page"],cycle=t["cycle"])
+                    store_page(c,t,rows,total)
+                except FairTimePause:
+                    raise
+                except SourceError as err:
+                    why=err.code
+                    errors[s.id]=why
+                    if why in ("source_total_drift","overlapping_source_pages","missing_page","page_count_mismatch"):
+                        invalidate_window(c,t,why)
+                    else:
+                        with c:
+                            c.execute("UPDATE collection_state SET status='blocked',reason=? WHERE id=?",(why,t["id"]))
+                    if session.pause_service(s,why):
+                        break
+                    return 1,{"outcome":"source_blocked","reason":why,"service_errors":errors}
+                t=c.execute("SELECT * FROM collection_state WHERE id=?",(tid,)).fetchone()
+        if "process" not in session.service_circuits and session.calls<session.cap:
+            if observed_award_calls!=session.service_attempts["awards"]:
+                observed_award_calls=session.service_attempts["awards"]
+                # Genuine source identity required. A discovery on a partial
+                # day is not evidence that a missing contract never existed.
+                queue_unlinked_awards(c,day)
+            rc,last_process=run_processes(session,day,day,call_ceiling=session.calls+session.jobcap)
+            if rc==1:
+                return 1,{"outcome":"source_blocked","reason":last_process["reason"],
+                           "conditional_process":last_process,"service_errors":errors}
+        if session.calls==before:
+            break
+    remaining=fair_snapshot(c,day)["remaining_streams"]
+    left=sum(remaining.values())
+    if left:
+        reason="transport_circuit_open" if session.service_circuits else "run_budget_exhausted"
+        return 75,{"outcome":"checkpoint","reason":reason,"incomplete_tasks":left,
+                   "service_errors":errors,"conditional_process":last_process}
+    require_range(c,day,day)
+    return 0,{"outcome":"complete","incomplete_tasks":0,"conditional_process":last_process}
