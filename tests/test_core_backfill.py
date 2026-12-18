@@ -64,6 +64,22 @@ class Backfill(unittest.TestCase):
         with self.c:self.c.execute("DELETE FROM baseline_process_plan WHERE day=?",(START,))
         with self.assertRaisesRegex(SourceError,"range_incomplete"): require_range(self.c,START,END)
 
+    def test_high_volume_date_over_one_shard_resumes_without_refetch(self):
+        s=next(x for x in STREAMS.values() if x.kind=="std_contract")
+        n=2405
+        f=Fixture({(s.id,START):[{"untyCntrctNo":"SYN-STD-"+str(i)} for i in range(n)]})
+        rc,info=self.run_chunk(f,40,START,START)
+        self.assertEqual((rc,info["reason"]),(75,"run_budget_exhausted"))
+        p=backfill_summary(self.c,START,START,detail=True)
+        detail=next(x for x in p["by_stream"] if x["stream"]==s.id)
+        self.assertEqual((detail["received_rows"],detail["received_pages"],detail["known_remaining_pages"]),(1900,19,6))
+        self.assertEqual(self.run_chunk(f,40,START,START)[0],0)
+        pages=[page for kind,_,page in f.calls if kind=="std_contract"]
+        self.assertEqual(pages,list(range(1,26)))
+        self.assertLessEqual(self.c.execute("SELECT max(attempts) FROM call_shards").fetchone()[0],20)
+        self.assertEqual(backfill_summary(self.c,START,START)["received_rows"],n)
+        verify(self.c)
+
     def test_backfill_resumes_volatile_window_next_kst_day_from_page_one(self):
         f=Fixture({(BID.id,START):[{"bidNtceNo":"SYN"+str(i)} for i in range(101)]})
         with mock.patch("g2b.engine.kst_day",return_value="2026-12-18"):
