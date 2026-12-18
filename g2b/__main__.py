@@ -30,6 +30,7 @@ def main(argv=None):
     p.add_argument("--db",required=True)
     p.add_argument("--date"); p.add_argument("--start"); p.add_argument("--end")
     p.add_argument("--reconcile",action="store_true")
+    p.add_argument("--fail-fast",action="store_true",help="stop this smoke/day diagnostic after first source error")
     p.add_argument("--as-of",help="immutable ISO-8601 slot time with timezone, Asia/Seoul operating day")
     p.add_argument("--budget",type=int,default=20,help="per distinct page-range job; 1..20")
     p.add_argument("--run-budget",type=int,help="whole dispatch allowance, separately constrained by KST service limits")
@@ -40,6 +41,7 @@ def main(argv=None):
     p.add_argument("--progress",action="store_true",help="stats: inspect an incomplete date range without claiming completion")
     a=p.parse_args(argv); session=None; c=None; guard=None; ret=1; report={}; start=utc()
     try:
+        if a.fail_fast and a.mode not in ("day","smoke"): raise ValueError("invalid_fail_fast_mode")
         if a.mode in ("day","smoke","incremental") and not a.date:
             raise ValueError("date_required")
         if a.mode=="backfill" and not(a.start and a.end):
@@ -75,7 +77,7 @@ def main(argv=None):
             cap=a.run_budget if a.run_budget is not None else a.budget
             if cap>20 and not os.getenv("G2B_DAILY_LIMITS_JSON"):
                 raise ValueError("explicit_daily_limits_required")
-            session=Session(c,Wire(unquote(key)),a.mode,a.budget,cap,limits(os.getenv("G2B_DAILY_LIMITS_JSON")),guard)
+            session=Session(c,Wire(unquote(key)),a.mode,a.budget,cap,limits(os.getenv("G2B_DAILY_LIMITS_JSON")),guard,fail_fast=a.fail_fast)
             if a.mode=="smoke":
                 ret,report=smoke(session,a.date)
             elif a.mode=="process":
