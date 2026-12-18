@@ -63,7 +63,8 @@ def args_from_plan(p,now):
     end=datetime.combine(now.date()+timedelta(days=1),time.min,KST)
     if (end-now).total_seconds()<p["max_seconds"]+120:
         deny("hard deadline would exceed the current KST admission day")
-    return quota_vector(p["per_service_caps"],p["prior_external_attempts"],p["quota_kst_day"])
+    quota_vector(p["per_service_caps"],p["prior_external_attempts"],p["quota_kst_day"])
+    return p["per_service_caps"]
 
 def pycmd(project,upstream,args):
     # -I ignores ambient PYTHONPATH. Add only the already authenticated trees.
@@ -71,10 +72,11 @@ def pycmd(project,upstream,args):
             "]; runpy.run_module('g2b.local_cli',run_name='__main__')")
     return [sys.executable,"-I","-S","-B","-c",script,*args]
 
-def core_env(extra=None,key=None):
+def core_env(limits=None,prior=None,key=None):
     env={k:os.environ[k] for k in ("LANG","LC_ALL","TZ") if k in os.environ}
     if key is not None:env["DATA_GO_KR_API_KEY"]=key
-    if extra is not None:env["G2B_DAILY_LIMITS_JSON"]=json.dumps(extra,separators=(",",":"))
+    if limits is not None:env["G2B_DAILY_LIMITS_JSON"]=json.dumps(limits,separators=(",",":"))
+    if prior is not None:env["G2B_PRIOR_ATTEMPTS_JSON"]=json.dumps(prior,separators=(",",":"))
     return env
 
 def drain(stream,acc):
@@ -93,14 +95,14 @@ def process_sample(pid):
     except (FileNotFoundError,PermissionError,ValueError,OSError):pass
     return io,rss
 
-def run_core(cmd,project,root,p,lock_fd,*,key=None,extra=None,collect=False):
+def run_core(cmd,project,root,p,lock_fd,*,key=None,limits=None,prior=None,collect=False,stop_file=None):
     started=perf_counter()
     before=resource.getrusage(resource.RUSAGE_CHILDREN)
     deadline=started+p["max_seconds"]+45 if collect else started+p["max_seconds"]
-    max_rss=0;last_io={};reason=None; data=bytearray()
+    max_rss=0;last_io={};reason=None; pending_stop=None; data=bytearray()
     previous=disk_guard(root,p["min_free_bytes"],p["max_workspace_bytes"])
     proc=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                          env=core_env(extra,key),cwd=project,start_new_session=True,pass_fds=(lock_fd,))
+                          env=core_env(limits,prior,key),cwd=project,start_new_session=True,pass_fds=(lock_fd,))
     del key
     grab=Thread(target=drain,args=(proc.stdout,data),daemon=True);grab.start()
     try:
@@ -108,17 +110,25 @@ def run_core(cmd,project,root,p,lock_fd,*,key=None,extra=None,collect=False):
             io,rss=process_sample(proc.pid)
             if io:last_io=io
             if rss:max_rss=max(max_rss,rss)
+            pressure=None
             try:
                 present=disk_guard(root,p["min_free_bytes"],p["max_workspace_bytes"])
                 if collect and present["workspace_bytes"]-previous["workspace_bytes"]>p["max_growth_bytes"]:
-                    reason="workspace growth pressure"
+                    pressure="workspace growth pressure"
             except Stop:
-                reason="shared disk headroom or path guard"
-            if perf_counter()>=deadline:reason="wall clock guard"
+                pressure="shared disk headroom or path guard"
+            now=perf_counter()
+            if pressure and stop_file is not None and pending_stop is None:
+                fd=os.open(stop_file,os.O_CREAT|os.O_EXCL|os.O_WRONLY|getattr(os,"O_NOFOLLOW",0),0o600)
+                with os.fdopen(fd,"w") as mark:
+                    mark.write("operator_backpressure\n");mark.flush();os.fsync(mark.fileno())
+                pending_stop=now
+            if now>=deadline:reason="wall clock guard"
+            elif pending_stop is not None and now-pending_stop>=35:reason="backpressure grace elapsed"
+            elif pressure and stop_file is None:reason=pressure
             if reason:
-                # Core already applies cooperative page guards. An abrupt resource
-                # shift leaves only an uncommitted raw tail; next approved exclusive
-                # collection must reconcile it from SQLite receipts before any request.
+                # Abrupt resource shifts can leave an uncommitted raw tail;
+                # the next authorized exclusive run must use the locked engine recovery.
                 with contextlib.suppress(ProcessLookupError):os.killpg(proc.pid,signal.SIGTERM)
                 try:proc.wait(timeout=4)
                 except subprocess.TimeoutExpired:
@@ -134,7 +144,7 @@ def run_core(cmd,project,root,p,lock_fd,*,key=None,extra=None,collect=False):
     print(json.dumps({"phase":"local_collect" if collect else "local_verify","wall_ms":round((perf_counter()-started)*1000),
              "wsl_child_cpu_ms":round(1000*((usage.ru_utime+usage.ru_stime)-(before.ru_utime+before.ru_stime))),
              "wsl_sampled_peak_rss_bytes":max_rss or None,"wsl_sampled_io":last_io or None,
-             "resource_halt":reason},sort_keys=True),flush=True)
+             "resource_halt":reason,"cooperative_backpressure":pending_stop is not None},sort_keys=True),flush=True)
     end=disk_guard(root,p["min_free_bytes"],p["max_workspace_bytes"])
     if collect and end["workspace_bytes"]-previous["workspace_bytes"]>p["max_growth_bytes"]:
         deny("local workspace grew beyond the approved per-run bound")
@@ -142,14 +152,15 @@ def run_core(cmd,project,root,p,lock_fd,*,key=None,extra=None,collect=False):
     if len(data)>65536:deny("local core aggregate output exceeded approved length")
     return proc.returncode,receipt(bytes(data))
 
-def use_counts(root,kst):
+def use_counts(root,kst,prior=False):
     p=root/DB
     if not p.exists():return dict.fromkeys(SERVICES,0)
     lcheck(p,"file")
+    table="local_prior_attempts" if prior else "quota_usage"
     with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True) as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_usage'").fetchone() is None:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() is None:
             deny("existing SQLite lacks its local provider-attempt ledger")
-        rows=dict(db.execute("SELECT service,attempts FROM quota_usage WHERE kst_day=?",(kst,)))
+        rows=dict(db.execute("SELECT service,attempts FROM "+table+" WHERE kst_day=?",(kst,)))
     if any(k not in SERVICES or type(n) is not int or n<0 for k,n in rows.items()):
         deny("invalid local provider-attempt ledger")
     return {k:rows.get(k,0) for k in SERVICES}
@@ -176,7 +187,7 @@ def key_from_pipe():
     if not re.fullmatch(r"[A-Za-z0-9%+/_=.-]{16,512}",key):deny("private credential input format invalid")
     return key
 
-def run(root,state,lock,p,extra,pr):
+def run(root,state,lock,p,limits,pr):
     released=p["release_sha"]
     date_args=["--date",DAY] if p["mode"]=="day" else ["--start",START,"--end",END]
     def cmd(pair,tail):return pycmd(*pair,tail)
@@ -201,25 +212,36 @@ def run(root,state,lock,p,extra,pr):
         if a not in (0,75):deny("cannot read consistent previous range progress")
         observed_before=x.get("summary",{}).get("verified_pages",0)
     # No previous real collection in this exact root is allowed to debit twice or bypass a narrower new amount.
-    day=p["quota_kst_day"]; old=use_counts(root,day)
-    run_budget=min(p["run_budget"],sum(max(extra[k]-old[k],0) for k in SERVICES))
+    day=p["quota_kst_day"]; old=use_counts(root,day); old_prior=use_counts(root,day,prior=True)
+    external=p["prior_external_attempts"]
+    if any(old_prior[k]>external[k] or old[k]<old_prior[k] for k in SERVICES):
+        deny("reviewed prior admissions cannot reduce the durable counted baseline")
+    baseline={k:old[k]+external[k]-old_prior[k] for k in SERVICES}
+    if any(baseline[k]>limits[k] for k in SERVICES):
+        deny("durable local and external admissions already exceed this approved service cap")
+    run_budget=min(p["run_budget"],sum(limits[k]-baseline[k] for k in SERVICES))
     if run_budget<=0:deny("all approved service headroom already used")
     retries=min(p["transport_retries"],run_budget)
-    quota={k:max(old[k],extra[k]) for k in SERVICES}
     used_dir=lcheck(state/"used","dir")
     atomic_json(used_dir/(p["request"]+".json"),{"utc":utcstamp(),"kst_day":day,"mode":p["mode"],"release_sha":released,
                 "run_budget":run_budget,"prior_external_attempts":p["prior_external_attempts"]})
     print(json.dumps({"phase":"before_local_provider","initial_nice":lowered_priority(),"bounded_new_calls":run_budget,
-          "prior_local_attempts":old,"prior_external_attempts":p["prior_external_attempts"]},sort_keys=True),flush=True)
+          "durable_admissions_before_prior_update":old,"external_admissions_already_counted":old_prior,
+          "requested_external_admissions":external},sort_keys=True),flush=True)
+    stop_file=used_dir/(p["request"]+".stop")
+    if stop_file.exists() or stop_file.is_symlink():deny("current backpressure marker already used")
     scope=[p["mode"],"--root",str(root),*date_args,"--budget","20","--run-budget",str(run_budget),
            "--transport-retries",str(retries),"--max-seconds",str(p["max_seconds"]),
            "--min-free-bytes",str(p["min_free_bytes"]),"--max-workspace-bytes",str(p["max_workspace_bytes"]),
-           "--max-growth-bytes",str(p["max_growth_bytes"])]
-    rc,report=run_core(cmd(pr,scope),pr[0],root,p,lock,key=key_from_pipe(),extra=quota,collect=True)
+           "--max-growth-bytes",str(p["max_growth_bytes"]),"--stop-file",str(stop_file)]
+    rc,report=run_core(cmd(pr,scope),pr[0],root,p,lock,key=key_from_pipe(),limits=limits,
+                       prior={"kst_day":day,"attempts":external},collect=True,stop_file=stop_file)
     after=use_counts(root,day)
-    used={k:after[k]-old[k] for k in SERVICES}
+    after_prior=use_counts(root,day,prior=True)
+    used={k:after[k]-baseline[k] for k in SERVICES}
     if (any(v<0 for v in used.values()) or sum(used.values())>run_budget
-            or any(after[k]>quota[k] for k in SERVICES) or report.get("attempted_calls")!=sum(used.values())):
+            or after_prior!=external or any(after[k]>limits[k] for k in SERVICES)
+            or report.get("attempted_calls")!=sum(used.values())):
         deny("reported local attempt counts do not match durable admission rows")
     print(json.dumps({"phase":"after_local_provider","admitted":used,"core_exit":rc,"aggregate":report,
                      **disk_guard(root,p["min_free_bytes"],p["max_workspace_bytes"])},sort_keys=True),flush=True)
@@ -251,10 +273,10 @@ def main():
         lcheck(plan,"file")
         if a.plan_sha256!=sha256(plan):deny("native-reviewed plan digest mismatch")
         p=json_file(plan)
-        extra=args_from_plan(p,datetime.now(KST))
+        limits=args_from_plan(p,datetime.now(KST))
         if plan.stem!=p["request"]:deny("approved plan filename and unique request differ")
         pr=released_paths(p["release_sha"])
-        return run(root,state,lock,p,extra,pr)
+        return run(root,state,lock,p,limits,pr)
 
 if __name__=="__main__":
     try:sys.exit(main())
