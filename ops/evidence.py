@@ -18,7 +18,8 @@ def safe_reason(value):
            "unsupported_composite_layout","unknown_corp_layout","unknown_agency_layout",
            "missing_corp_identity","missing_agency_identity","unknown_service","missing_api_key",
            "dns_resolution_failed","tls_validation_failed","tls_handshake_error","network_timeout",
-           "connection_refused","connection_reset","network_unreachable","no_observed_bid_for_process","malformed_api_response","service_not_allowed",
+           "connection_refused","connection_reset","network_unreachable","tls_protocol_error",
+           "upstream_error_unspecified","upstream_query_rejected","no_observed_bid_for_process","malformed_api_response","service_not_allowed",
            "source_total_drift","overlapping_source_pages","missing_page","page_count_mismatch","daily_budget_exhausted",
            "run_budget_exhausted","unclassified_error","invalid_config_or_upstream_missing","malformed_response",
            "missing_primary_contract_number","missing_primary_notice_number","invalid_json","unsupported_content_type",
@@ -40,7 +41,7 @@ def print_probe(path,day):
             tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "smoke_diagnostics" in tables:
                 enum={"prerequisite","admission","request_parameters","native_https","response_decode",
-                      "response_validate","projection","source_shape","complete"}
+                      "response_validate","projection","source_shape","complete","unavailable"}
                 for svc,stage,admitted,wire,elapsed,wire_ms in c.execute(
                         """SELECT service,stage,admitted_attempts,wire_attempts,elapsed_ms,wire_ms
                            FROM smoke_diagnostics ORDER BY run"""):
