@@ -27,14 +27,15 @@ class RolloutTests(unittest.TestCase):
             G2B_DAY_ACCEPTED="true",G2B_INITIAL_ROLLOUT=mode,GITHUB_REPOSITORY="comus93/g2b-data",
             GITHUB_REF="refs/heads/main",GITHUB_EVENT_NAME="push",GITHUB_RUN_ATTEMPT="1",
             GITHUB_SHA="a"*40,G2B_CHECKED_HEAD="a"*40,G2B_RELEASE_SHA="b"*40,
-            G2B_SOURCE_PREFLIGHT_KST_DAY="2026-12-19")
+            G2B_SOURCE_PREFLIGHT_KST_DAY="2026-12-19",G2B_ROLLOUT_REQUEST_KST_DAY="2026-12-20")
     def test_same_day_and_any_routine_gate_block_first(self):
         actual=datetime(2026,12,20,12,tzinfo=KST)
         with patch.dict(os.environ,self.guard_env(),clear=True):
             main_gate("first-backfill",actual)
         for key,value in (("G2B_SOURCE_PREFLIGHT_KST_DAY","2026-12-20"),("G2B_DAY_ACCEPTED","false"),
                           ("G2B_BACKFILL_ENABLED","true"),("G2B_PREFLIGHT_ENABLED","true"),
-                          ("G2B_SCHEDULE_ENABLED","true"),("G2B_MUTATION_APPROVED","true"),("GITHUB_RUN_ATTEMPT","2")):
+                          ("G2B_SCHEDULE_ENABLED","true"),("G2B_MUTATION_APPROVED","true"),("GITHUB_RUN_ATTEMPT","2"),
+                          ("G2B_ROLLOUT_REQUEST_KST_DAY","2026-12-19")):
             with patch.dict(os.environ,self.guard_env()|{key:value},clear=True),self.assertRaises(Problem):
                 main_gate("first-backfill",actual)
         with patch.dict(os.environ,self.guard_env("backfill-readiness")|{"DATA_GO_KR_API_KEY":"synthetic"},clear=True),self.assertRaises(Problem):
