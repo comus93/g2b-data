@@ -1,0 +1,20 @@
+name: G2B synthetic continuous verification
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compile and run hermetic synthetic tests (no live calls, secrets, or data)
+        run: |
+          python3 -m compileall -q ops g2b tests
+          python3 -m unittest discover -s tests -p 'test*.py' -v
+      - name: Verify actual CLI usage surface
+        run: |
+          python3 -m ops.run --help
+          python3 -m g2b --help
