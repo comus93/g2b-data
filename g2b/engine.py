@@ -4,7 +4,7 @@ import re
 import sqlite3
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
-from .db import digest, observe, utc
+from .db import digest, observe, utc, measures, encode
 from .streams import STREAMS, BUSINESS, dates, process_stream
 from .wire import SourceError, val
 
@@ -18,7 +18,7 @@ def limits(text):
         v=json.loads(text)
     except (ValueError,TypeError):
         raise ValueError("invalid_daily_limits") from None
-    if not isinstance(v,dict) or set(v)!=set(SERVICES) or any(type(n)!=int or not 1<=n<=1000000 for n in v.values()):
+    if not isinstance(v,dict) or set(v)!=set(SERVICES) or any(type(n)!=int or not 0<=n<=1000000 for n in v.values()):
         raise ValueError("invalid_daily_limits")
     return v
 
@@ -32,7 +32,7 @@ class Session:
             self.id=c.execute("INSERT INTO collection_runs(mode,started_utc,status) VALUES (?,?,'running')",
                 (mode,utc())).lastrowid
 
-    def request(self,s,day,page=1,size=100,identifier=None):
+    def request(self,s,day,page=1,size=100,identifier=None,cycle=""):
         if self.calls>=self.cap:
             raise SourceError("run_budget_exhausted")
         now=datetime.now(KST).date().isoformat()
@@ -41,6 +41,12 @@ class Session:
             if self.c.execute("UPDATE quota_usage SET attempts=attempts+1 WHERE kst_day=? AND service=? AND attempts<?",
                      (now,s.service,self.daily[s.service])).rowcount!=1:
                 raise SourceError("daily_budget_exhausted")
+            first=((page-1)//self.jobcap)*self.jobcap+1; last=first+self.jobcap-1
+            token=digest([cycle,s.id,day,identifier,first,last])
+            self.c.execute("INSERT OR IGNORE INTO call_shards VALUES (?,?,?,?,?,0)",(self.id,token,s.service,first,last))
+            if self.c.execute("UPDATE call_shards SET attempts=attempts+1 WHERE run=? AND token=? AND attempts<?",
+                    (self.id,token,self.jobcap)).rowcount!=1:
+                raise SourceError("job_budget_exhausted")
             self.c.execute("UPDATE collection_runs SET calls=calls+1 WHERE id=?",(self.id,))
         self.calls+=1                         # reserve BEFORE the request, even on HTTP failure
         return self.wire.get(s,day,page,size,identifier)
@@ -86,6 +92,8 @@ def require_range(c,start,end):
         complete={k[0] for k in c.execute("SELECT stream FROM collection_state WHERE cycle='baseline' AND day=? AND status='done'",(day,))}
         if complete!=set(STREAMS):
             raise SourceError("range_incomplete")
+    if c.execute("SELECT 1 FROM process_queue WHERE day BETWEEN ? AND ? AND status<>'done' LIMIT 1",(start,end)).fetchone():
+        raise SourceError("range_incomplete")
 
 def store_page(c,t,rows,total):
     """Rows, source versions, observations and cursor commit or roll back together."""
@@ -107,6 +115,7 @@ def store_page(c,t,rows,total):
         if observed>total:
             raise SourceError("page_count_mismatch")
         c.execute("INSERT INTO page_receipts VALUES (?,?,?,?,?,?)",(t["id"],page,len(rows),total,digest(hashes),stamp))
+        c.execute("INSERT INTO page_metrics VALUES (?,?,?)",(t["id"],page,encode(measures(s,rows,hashes))))
         c.execute("UPDATE collection_state SET next_page=?,expected=?,observed=?,status=?,reason=NULL WHERE id=?",
                (page+1,total,observed,"done" if observed==total else "pending",t["id"]))
         if observed==total:
@@ -149,7 +158,7 @@ def collect(session,mode,start,end,as_of=None,reconcile=False):
                     t=c.execute("SELECT * FROM collection_state WHERE id=?",(t0["id"],)).fetchone()
                     if t["status"]=="done":
                         break
-                    total,rows=session.request(s,t["day"],page)
+                    total,rows=session.request(s,t["day"],page,cycle=t["cycle"])
                     store_page(c,t,rows,total)
             except SourceError as err:
                 why=err.code
@@ -171,9 +180,22 @@ def collect(session,mode,start,end,as_of=None,reconcile=False):
         return 1,{"outcome":"source_blocked","incomplete_tasks":unfinished,"service_errors":errors}
     if unfinished:
         return 75,{"outcome":"checkpoint","incomplete_tasks":unfinished,"service_errors":errors}
-    if mode in ("day","backfill"):
+    # Only after the primary queries are sealed. One unresolved notice per
+    # business/day is a conditional diagnostic, never a replacement for
+    # primary collection or a claim that all process links were mirrored.
+    selected_days=sorted({d for _,d in pairs})
+    for day in selected_days:
+        queue_unlinked_awards(c,day)
+    oldest=selected_days[0]
+    if mode=="incremental":
+        previous=c.execute("SELECT min(day) FROM process_queue WHERE status<>'done' AND day<=?",(end,)).fetchone()[0]
+        if previous: oldest=min(oldest,previous)
+    prc,extra=run_processes(session,oldest,selected_days[-1])
+    if prc==0 and mode in ("day","backfill"):
         require_range(c,start,end)
-    return 0,{"outcome":"complete","incomplete_tasks":0}
+    return prc,{"outcome":"complete" if prc==0 else ("checkpoint" if prc==75 else "source_blocked"),
+                "incomplete_tasks":0,"conditional_process":extra}
+
 
 def smoke(session,day):
     # Each response is one page (size 1), not evidence of day completeness.
@@ -186,6 +208,9 @@ def smoke(session,day):
         if s.kind in ("bid","award") and rows and source is None:
             n=val(rows[0],"bidNtceNo")
             if n: source=(n,val(rows[0],"bidNtceOrd"))
+        if s.kind=="process" and any(val(r,"bidNtceNo")!=identifier[0] or
+                (identifier[1] and val(r,"bidNtceOrd")!=identifier[1]) for r in rows):
+            raise SourceError("process_identity_mismatch")
         with session.c:
             for row in rows:
                 observe(session.c,s,row,utc())
@@ -204,3 +229,67 @@ def smoke(session,day):
                 session.c.execute("INSERT OR REPLACE INTO smoke_results VALUES (?,?,?,NULL,NULL,?)",
                                   (session.id,s.service,s.op,e.code))
     return int(any(x["outcome"]=="failed" for x in reports.values())),{"scope":"connectivity_sample_only","services":reports}
+
+def queue_unlinked_awards(c,day):
+    with c:
+        for b in BUSINESS:
+            if c.execute("SELECT 1 FROM process_queue WHERE day=? AND business=? AND reason='award_without_contract'",(day,b)).fetchone():
+                continue
+            row=c.execute("""SELECT a.notice_no,a.ordinal FROM awards a
+                    WHERE a.business=? AND a.notice_no<>'' AND substr(a.final_date,1,10)=?
+                    AND NOT EXISTS(SELECT 1 FROM contracts k WHERE k.notice_no=a.notice_no)
+                    ORDER BY a.notice_no,a.ordinal LIMIT 1""",(b,day)).fetchone()
+            if row:
+                enqueue_process(c,b,row[0],row[1] or "",day,"award_without_contract")
+
+def enqueue_process(c,b,n,ord_,day,reason):
+    if b not in BUSINESS or not n:
+        raise SourceError("process_requires_bid")
+    c.execute("""INSERT OR IGNORE INTO process_queue(business,notice_no,ordinal,day,reason)
+                 VALUES (?,?,?,?,?)""",(b,n,ord_ or "",day,reason))
+    return c.execute("""SELECT id FROM process_queue WHERE business=? AND notice_no=? AND ordinal=? AND day=? AND reason=?""",
+                     (b,n,ord_ or "",day,reason)).fetchone()[0]
+
+def run_processes(session,start,end,only=None):
+    c=session.c; done=0; blocked=0; empty=0; err=None
+    todo=c.execute("""SELECT * FROM process_queue WHERE status<>'done' AND day BETWEEN ? AND ?
+                    AND (? IS NULL OR id=?) ORDER BY day,id""",(start,end,only,only)).fetchall()
+    for seed in todo:
+        while session.calls<session.cap:
+            t=c.execute("SELECT * FROM process_queue WHERE id=?",(seed["id"],)).fetchone()
+            if t["status"]=="done":break
+            s=process_stream(t["business"]);page=t["next_page"]
+            try:
+                total,rows=session.request(s,None,page,100,(t["notice_no"],t["ordinal"]),cycle="process:"+str(t["id"]))
+                if t["expected"] is not None and t["expected"]!=total:
+                    raise SourceError("source_total_drift")
+                if len(rows)!=min(100,max(0,total-(page-1)*100)):
+                    raise SourceError("page_count_mismatch")
+                if any(val(r,"bidNtceNo")!=t["notice_no"] or
+                       (t["ordinal"] and val(r,"bidNtceOrd")!=t["ordinal"]) for r in rows):
+                    raise SourceError("process_identity_mismatch")
+                with c:
+                    seen={observe(c,s,r,utc()) for r in rows}
+                    for fp in seen:
+                        if c.execute("SELECT 1 FROM process_members WHERE job=? AND fp=?",(t["id"],fp)).fetchone():
+                            raise SourceError("overlapping_source_pages")
+                        c.execute("INSERT INTO process_members VALUES (?,?)",(t["id"],fp))
+                    count=t["observed"]+len(rows);status="done" if count==total else "pending"
+                    c.execute("UPDATE process_queue SET status=?,next_page=?,expected=?,observed=?,last_error=NULL WHERE id=?",
+                               (status,page+1,total,count,seed["id"]))
+                    if status=="done":
+                        c.execute("DELETE FROM process_members WHERE job=?",(t["id"],))
+                        done+=1;empty+=int(total==0)
+            except SourceError as e:
+                err=e.code; blocked+=1
+                with c:
+                    if err in ("overlapping_source_pages","source_total_drift","page_count_mismatch","missing_page"):
+                        c.execute("DELETE FROM process_members WHERE job=?",(t["id"],))
+                        c.execute("UPDATE process_queue SET next_page=1,expected=NULL,observed=0 WHERE id=?",(t["id"],))
+                    c.execute("UPDATE process_queue SET status='blocked',last_error=? WHERE id=?",(err,t["id"]))
+                break
+        if err or session.calls>=session.cap: break
+    left=c.execute("""SELECT count(*) FROM process_queue WHERE status<>'done' AND day BETWEEN ? AND ?
+                    AND (? IS NULL OR id=?)""",(start,end,only,only)).fetchone()[0]
+    return (1 if err and err!="daily_budget_exhausted" else 75 if left else 0),{
+        "finished":done,"returned_empty":empty,"pending":left,"blocked":blocked,"reason":err}

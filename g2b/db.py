@@ -21,6 +21,11 @@ CREATE TABLE IF NOT EXISTS source_records(
  first_seen_utc TEXT NOT NULL, last_seen_utc TEXT NOT NULL, raw_json TEXT NOT NULL,
  UNIQUE(stream,version_hash));
 CREATE INDEX IF NOT EXISTS source_entity ON source_records(stream,entity_key);
+CREATE TABLE IF NOT EXISTS observed_heads(
+ stream TEXT NOT NULL,entity_key TEXT NOT NULL,latest_src INTEGER NOT NULL REFERENCES source_records, PRIMARY KEY(stream,entity_key));
+CREATE TABLE IF NOT EXISTS observed_transitions(
+ id INTEGER PRIMARY KEY,src INTEGER NOT NULL REFERENCES source_records,prior_src INTEGER REFERENCES source_records,observed_utc TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS transition_src ON observed_transitions(src);
 CREATE TABLE IF NOT EXISTS bids(
  src INTEGER PRIMARY KEY REFERENCES source_records, business TEXT NOT NULL,
  notice_no TEXT NOT NULL, ordinal TEXT, title TEXT, item_name TEXT, buyer TEXT,
@@ -48,6 +53,14 @@ CREATE INDEX IF NOT EXISTS history_key ON contract_history(unified_no);
 CREATE TABLE IF NOT EXISTS procurement_process(
  src INTEGER PRIMARY KEY REFERENCES source_records, business TEXT NOT NULL, notice_no TEXT,
  ordinal TEXT, plan_no TEXT, spec_no TEXT, request_no TEXT, title TEXT);
+CREATE TABLE IF NOT EXISTS process_queue(
+ id INTEGER PRIMARY KEY,business TEXT NOT NULL,notice_no TEXT NOT NULL,ordinal TEXT NOT NULL,
+ reason TEXT NOT NULL,day TEXT NOT NULL,next_page INTEGER NOT NULL DEFAULT 1, expected INTEGER,
+ observed INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending',last_error TEXT,
+ UNIQUE(business,notice_no,ordinal,reason,day));
+CREATE TABLE IF NOT EXISTS process_members(
+ job INTEGER NOT NULL REFERENCES process_queue, fp TEXT NOT NULL, PRIMARY KEY(job,fp));
+CREATE INDEX IF NOT EXISTS process_needs ON process_queue(status,day);
 CREATE TABLE IF NOT EXISTS standards(
  src INTEGER PRIMARY KEY REFERENCES source_records, stream_kind TEXT NOT NULL, business TEXT,
  notice_no TEXT, ordinal TEXT, unified_no TEXT, title TEXT, supplier TEXT, biz_no TEXT,
@@ -63,6 +76,9 @@ CREATE TABLE IF NOT EXISTS page_receipts(
  task INTEGER NOT NULL REFERENCES collection_state, page INTEGER NOT NULL, count INTEGER NOT NULL,
  reported_total INTEGER NOT NULL, fingerprint TEXT, observed_utc TEXT NOT NULL,
  PRIMARY KEY(task,page));
+CREATE TABLE IF NOT EXISTS page_metrics(
+ task INTEGER NOT NULL, page INTEGER NOT NULL, measures TEXT NOT NULL, PRIMARY KEY(task,page),
+ FOREIGN KEY(task,page) REFERENCES page_receipts(task,page) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS page_members(
  task INTEGER NOT NULL REFERENCES collection_state, fingerprint TEXT NOT NULL, page INTEGER NOT NULL,
  PRIMARY KEY(task,fingerprint));
@@ -71,6 +87,10 @@ CREATE TABLE IF NOT EXISTS collection_runs(
  status TEXT NOT NULL, reason TEXT, calls INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS quota_usage(
  kst_day TEXT NOT NULL, service TEXT NOT NULL, attempts INTEGER NOT NULL, PRIMARY KEY(kst_day,service));
+CREATE TABLE IF NOT EXISTS call_shards(
+ run INTEGER NOT NULL REFERENCES collection_runs, token TEXT NOT NULL, service TEXT NOT NULL,
+ first_page INTEGER NOT NULL,last_page INTEGER NOT NULL,attempts INTEGER NOT NULL,
+ PRIMARY KEY(run,token));
 CREATE TABLE IF NOT EXISTS smoke_results(
  run INTEGER NOT NULL REFERENCES collection_runs, service TEXT NOT NULL, op TEXT NOT NULL,
  total INTEGER, page_rows INTEGER, outcome TEXT NOT NULL, PRIMARY KEY(run,service));
@@ -85,19 +105,24 @@ CREATE VIEW IF NOT EXISTS reconciliation AS
 """
 # Tables and views with real records are never dumped to public CI logs.
 DATA_TABLES = ("bids","awards","contracts","contract_parties","contract_history",
-               "procurement_process","standards","source_records","collection_state","collection_runs")
+               "procurement_process","process_queue","standards","source_records","collection_state","collection_runs")
 
 def connect(path):
     c = sqlite3.connect(path)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     c.execute("PRAGMA busy_timeout=5000")
-    if c.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+    v=c.execute("PRAGMA user_version").fetchone()[0]
+    if v not in (0, 1, 2):
         raise SourceError("unknown_schema_version")
     if c.execute("PRAGMA user_version").fetchone()[0] == 0:
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
             raise SourceError("not_g2b_database")
-        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=1; COMMIT;")
+        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=2; COMMIT;")
+    elif v==1:
+        # New structures are additive. Do not invent transitions/quality metrics
+        # for pages checked before the migration.
+        c.executescript("BEGIN;\n"+SCHEMA+"\nPRAGMA user_version=2; COMMIT;")
     return c
 
 def ident(stream, row):
@@ -124,6 +149,11 @@ def observe(c, s, row, stamp):
       VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(stream,version_hash) DO UPDATE SET last_seen_utc=excluded.last_seen_utc""",
       (s.id,ek,h,val(row,"rgstDt"),val(row,"dltDt","chgDt"),stamp,stamp,encode(row)))
     src=c.execute("SELECT id FROM source_records WHERE stream=? AND version_hash=?",(s.id,h)).fetchone()[0]
+    head=c.execute("SELECT latest_src FROM observed_heads WHERE stream=? AND entity_key=?",(s.id,ek)).fetchone()
+    if head is None or head[0]!=src:
+        c.execute("INSERT INTO observed_transitions(src,prior_src,observed_utc) VALUES (?,?,?)",(src,head[0] if head else None,stamp))
+        c.execute("""INSERT INTO observed_heads VALUES (?,?,?) ON CONFLICT(stream,entity_key)
+                    DO UPDATE SET latest_src=excluded.latest_src""",(s.id,ek,src))
     v=lambda *names: val(row,*names)
     def ins(table, values):
         c.execute("INSERT OR IGNORE INTO "+table+" VALUES ("+",".join("?" for _ in values)+")",values)
@@ -170,11 +200,12 @@ def verify(c):
         OR s.observed<>(SELECT coalesce(sum(count),0) FROM page_receipts r WHERE r.task=s.id)
         OR s.next_page<>(1+(SELECT count(*) FROM page_receipts r WHERE r.task=s.id))
         LIMIT 1""").fetchone()
-    if bad:
+    if bad or c.execute("""SELECT 1 FROM process_queue WHERE status='done' AND (expected IS NULL OR observed<>expected)
+          UNION ALL SELECT 1 FROM call_shards WHERE attempts>20 OR attempts>last_page-first_page+1 LIMIT 1""").fetchone():
         raise SourceError("checkpoint_invariant_failure")
 
-def stats(c):
-    return {"table_counts":{t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in DATA_TABLES},
+def stats(c,day=None):
+    out={"table_counts":{t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in DATA_TABLES},
       "coverage":[dict(r) for r in c.execute("SELECT status,count(*) AS tasks,min(day) AS first,max(day) AS last FROM collection_state GROUP BY status")],
       "reconciliation":[dict(r) for r in c.execute("""SELECT stream_kind AS kind,
       count(*) AS observed_rows,sum(has_primary_key_match=1) AS matching,
@@ -184,3 +215,46 @@ def stats(c):
       "parties_with_number":c.execute("SELECT count(*) FROM contract_parties WHERE biz_no<>''").fetchone()[0]},
       "api_attempts_by_kst_day":[dict(r) for r in c.execute("SELECT * FROM quota_usage ORDER BY kst_day,service")],
       "sqlite_bytes":c.execute("PRAGMA page_size").fetchone()[0]*c.execute("PRAGMA page_count").fetchone()[0]}
+
+    if day is not None:
+        scans=[]
+        for st in c.execute("""SELECT id,cycle,stream,status,expected AS source_total,observed AS read_rows,
+            next_page-1 AS completed_pages,restarts,reason FROM collection_state
+            WHERE day=? ORDER BY cycle,stream""",(day,)):
+            record=dict(st); id_=record.pop("id")
+            metrics={}
+            for r in c.execute("SELECT measures FROM page_metrics WHERE task=?",(id_,)):
+                for k,n in json.loads(r[0]).items(): metrics[k]=metrics.get(k,0)+n
+            # On migrated or incomplete DBs a missing total is not proof of 0.
+            record["metrics"]=metrics
+            record["measured_pages"]=c.execute("SELECT count(*) FROM page_metrics WHERE task=?",(id_,)).fetchone()[0]
+            scans.append(record)
+        out["date"]=day; out["scans"]=scans
+    return out
+
+def measures(s,rows,hashes):
+    keys=("distinct_rows","duplicate_rows","rows_with_title","rows_with_registration_time","rows_with_item",
+          "rows_with_open_time","rows_with_award_time","rows_with_sign_date","rows_with_amount",
+          "rows_with_notice","rows_with_contract","rows_with_ordinal","rows_with_supplier_name",
+          "rows_with_supplier_number","rows_with_demand_agency","rows_with_multiple_parties")
+    m=dict.fromkeys(keys,0)
+    m["distinct_rows"]=len(set(hashes));m["duplicate_rows"]=len(rows)-m["distinct_rows"]
+    for r in rows:
+        def inc(k,*keys):
+            if val(r,*keys): m[k]+=1
+        inc("rows_with_title","bidNtceNm","cntrctNm")
+        inc("rows_with_registration_time","rgstDt")
+        inc("rows_with_item","dtilPrdctClsfcNoNm","prdctSpecNm","pubPrcrmntClsfcNm","prdctNm")
+        inc("rows_with_open_time","opengDt","rlOpengDt","opengDate")
+        inc("rows_with_award_time","fnlSucsfDate")
+        inc("rows_with_sign_date","cntrctCnclsDate","cntrctDate")
+        inc("rows_with_amount","sucsfbidAmt","fnlSucsfAmt","thtmCntrctAmt","totCntrctAmt","cntrctAmt","asignBdgtAmt")
+        inc("rows_with_notice","bidNtceNo","ntceNo")
+        inc("rows_with_contract","untyCntrctNo","cntrctNo","dcsnCntrctNo")
+        inc("rows_with_ordinal","bidNtceOrd","cntrctOrd")
+        ps=r.get("g2bBusinessParties",[])
+        m["rows_with_supplier_name"]+=int(bool(val(r,"bidwinnrNm","rprsntCorpNm","fnlSucsfCorpNm") or any(p["name"] for p in ps)))
+        m["rows_with_supplier_number"]+=int(bool(bizno(val(r,"bidwinnrBizno","rprsntCorpBizrno","fnlSucsfCorpBizrno")) or any(p["number"] for p in ps)))
+        m["rows_with_demand_agency"]+=int(bool(val(r,"dminsttNm","dmndInsttNm") or r.get("g2bDemandAgencies")))
+        m["rows_with_multiple_parties"]+=int(len(ps)>1)
+    return m

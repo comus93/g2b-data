@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from urllib.parse import unquote
 from .db import connect, stats, verify, utc, observe
-from .engine import KST, Session, collect, limits, require_range, smoke
+from .engine import KST, Session, collect, limits, require_range, smoke, enqueue_process, run_processes
 from .streams import BUSINESS, dates, process_stream
 from .wire import SourceError, Wire
 
@@ -29,7 +29,8 @@ def main(argv=None):
         if a.mode=="backfill" and not(a.start and a.end):
             raise ValueError("range_required")
         if bool(a.start)!=bool(a.end): raise ValueError("incomplete_range")
-        if a.date: date.fromisoformat(a.date)
+        if a.date and date.fromisoformat(a.date)>datetime.now(KST).date():
+            raise ValueError("future_day_not_allowed")
         if a.start: tuple(dates(a.start,a.end))
         if a.mode in ("day","backfill") and (a.end or a.date)>=datetime.now(KST).date().isoformat():
             raise ValueError("use_incremental_for_open_calendar_day")
@@ -39,7 +40,7 @@ def main(argv=None):
         if a.mode in ("verify","stats"):
             verify(c)
             if a.start: require_range(c,a.start,a.end)
-            report=stats(c) if a.mode=="stats" else {"outcome":"integrity_ok","closed_range_verified":bool(a.start)}
+            report=stats(c,a.date) if a.mode=="stats" else {"outcome":"integrity_ok","closed_range_verified":bool(a.start)}
             ret=0
         else:
             key=os.environ.get("DATA_GO_KR_API_KEY","").strip()
@@ -52,19 +53,11 @@ def main(argv=None):
             elif a.mode=="process":
                 ident=(os.getenv("G2B_NOTICE_NO","").strip(),os.getenv("G2B_NOTICE_ORD","").strip())
                 if not a.business or not ident[0]: raise ValueError("process_identifier_required")
-                s=process_stream(a.business)
-                # Conditional lookup; aggregate-only output and private raw preservation.
-                total,rows=session.request(s,None,1,100,ident); all_rows=list(rows)
-                pages=(total+99)//100
-                if pages>min(a.budget,cap): raise SourceError("conditional_lookup_too_large")
-                for page in range(2,pages+1):
-                    new_total,more=session.request(s,None,page,100,ident)
-                    if new_total!=total: raise SourceError("source_total_drift")
-                    all_rows+=more
-                if any(str(r.get("bidNtceNo",""))!=ident[0] for r in all_rows): raise SourceError("process_id_mismatch")
-                with c:
-                    for r in all_rows: observe(c,s,r,utc())
-                ret,report=0,{"outcome":"conditional_lookup_complete","total":total}
+                dd=a.date or datetime.now(KST).date().isoformat()
+                with c: job=enqueue_process(c,a.business,ident[0],ident[1],dd,"explicit")
+                ret,details=run_processes(session,dd,dd,job)
+                report={"outcome":"conditional_lookup_complete" if ret==0 else "conditional_lookup_pending",
+                        "conditional_process":details}
             else:
                 ret,report=collect(session,a.mode,a.start or a.date,a.end or a.date,a.as_of,a.reconcile)
             verify(c)

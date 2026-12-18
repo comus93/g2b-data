@@ -141,5 +141,43 @@ class Core(unittest.TestCase):
         self.assertEqual(len(f.calls),5);self.assertEqual(report["services"]["process"]["outcome"],"reachable_empty")
         self.assertFalse(self.c.execute("SELECT 1 FROM collection_state").fetchone())
 
+    def test_a_b_a_observation_and_per_day_metrics(self):
+        s=stream("bid"); r={"bidNtceNo":"SYN1","bidNtceNm":"alpha","bidNtceOrd":"000"}
+        f=Fake({s.id:[r,r.copy()]})
+        self.assertEqual(collect(self.session(f),"day",DAY,DAY)[0],0)
+        q=next(x for x in stats(self.c,DAY)["scans"] if x["stream"]==s.id)
+        self.assertEqual((q["source_total"],q["read_rows"],q["metrics"]["distinct_rows"],q["metrics"]["duplicate_rows"]),(2,2,1,1))
+        with self.c:
+            observe(self.c,s,dict(r,bidNtceNm="beta"),"later")
+            observe(self.c,s,r,"later_again")
+        rows=self.c.execute("SELECT src FROM observed_transitions ORDER BY id").fetchall()
+        self.assertEqual(rows[0][0],rows[-1][0]);self.assertNotEqual(rows[0][0],rows[-2][0])
+
+    def test_conditional_feed_saved_and_resume_is_idempotent(self):
+        s=stream("award");ps=process_stream(s.business)
+        f=Fake({s.id:[{"bidNtceNo":"SYN-A","bidNtceOrd":"001","fnlSucsfDate":DAY}],
+                ps.id:[{"bidNtceNo":"SYN-A","bidNtceOrd":"001","orderPlanNo":"SYN-PLAN"}]})
+        self.assertEqual(collect(self.session(f,26),"day",DAY,DAY)[0],75)
+        self.assertEqual(collect(self.session(f),"day",DAY,DAY)[0],0)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM procurement_process").fetchone()[0],1)
+        self.assertEqual(collect(self.session(f),"day",DAY,DAY)[0],0)
+        self.assertEqual(len([x for x in f.calls if x[0]==ps.id]),1)
+
+    def test_exhausted_service_can_be_zero_and_no_call_sent(self):
+        cfg=dict.fromkeys(("bids","awards","contracts","standard","process"),1);cfg["bids"]=0
+        cfg=limits(json.dumps(cfg))
+        f=Fake();sess=Session(self.c,f,"fixture",20,20,cfg)
+        with self.assertRaisesRegex(SourceError,"daily_budget_exhausted"):
+            sess.request(stream("bid"),DAY)
+        self.assertFalse(f.calls);self.assertEqual(sess.calls,0)
+
+    def test_shard_guard_is_enforced_when_whole_run_larger(self):
+        f=Fake()
+        s=stream("bid");sess=Session(self.c,f,"fixture",2,10,dict.fromkeys(("bids","awards","contracts","standard","process"),10))
+        sess.request(s,DAY,1);sess.request(s,DAY,2)
+        with self.assertRaisesRegex(SourceError,"job_budget_exhausted"):sess.request(s,DAY,2)
+        sess.request(s,DAY,3)
+        self.assertEqual(len(f.calls),3);verify(self.c)
+
 if __name__=="__main__":
     unittest.main()
