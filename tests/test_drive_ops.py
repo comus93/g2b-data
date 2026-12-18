@@ -3,10 +3,11 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime
 from pathlib import Path
 from ops.drive import Drive,Problem,Remote,TAG,dig,new_db
-from ops.run import KST,window
+from ops.run import KST,window,execute,reserve,account
 
 def md(data): return hashlib.md5(data).hexdigest()
 class LocalDrive(Drive):
@@ -104,6 +105,31 @@ class DriveTests(unittest.TestCase):
             self.d=LocalDrive(self.a);setattr(self.d,prop,value)
             with self.assertRaises(Problem):self.d.publish(self.b,self.d.meta())
             self.assertEqual(self.d.published,0)
+    def test_conservative_quota_reserve_survives_crash_and_refunds_only_after_accounting(self):
+        limits={s:100 for s in ("bids","awards","contracts","standard","process")}
+        day="2026-12-18"; base=self.d.meta()
+        n,old,actual,used=reserve(self.d,base,self.a,day,limits,20,10)
+        self.assertEqual(n,20);self.assertEqual(set(actual.values()),{20})
+        self.assertEqual(self.d.props0["quotaBooked"],"20,20,20,20,20")
+        # Lost collector => next invocation sees these reserved attempts even with unchanged DB.
+        n,old,actual,used=reserve(self.d,base,self.a,day,limits,20,10)
+        self.assertEqual(used,[20]*5)
+        with sqlite3.connect(self.a) as c:
+            c.execute("CREATE TABLE quota_usage(kst_day,service,attempts)")
+            c.execute("INSERT INTO quota_usage VALUES(?,?,?)",(day,"bids",3))
+        account(self.d,self.a,day,old,actual,used)
+        self.assertEqual(self.d.props0["quotaBooked"],"23,20,20,20,20")
+    def test_block_before_secret_access_and_wrong_restore_requires_exact_confirmation(self):
+        import os
+        valid=dict(GITHUB_REPOSITORY="comus93/g2b-data",GITHUB_REF="refs/heads/main",GITHUB_SHA="a"*40,
+              G2B_CHECKED_HEAD="a"*40,G2B_RELEASE_SHA="b"*40,GITHUB_RUN_ATTEMPT="1",
+              GITHUB_EVENT_NAME="workflow_dispatch")
+        with patch.dict(os.environ,valid,clear=True), patch.object(Drive,"from_env",side_effect=AssertionError("unexpected credentials")):
+            with self.assertRaises(Problem):
+                execute("bootstrap",self.a,datetime(2026,12,18,10,tzinfo=KST),"morning")
+        self.d.publish(self.b,self.d.meta())
+        m=self.d.meta()
+        with self.assertRaises(Problem):self.d.restore(self.b,m,None)
     def test_sunday_evening_and_other_slots(self):
         sun=datetime(2026,12,20,17,25,tzinfo=KST)
         self.assertTrue(window(sun,"evening")[2]);self.assertFalse(window(sun,"morning")[2])
