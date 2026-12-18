@@ -50,6 +50,10 @@ class Evidence(unittest.TestCase):
             with sqlite3.connect(p) as db:
                 db.executescript("""CREATE TABLE smoke_results(service,op,total,page_rows,outcome);
                     CREATE TABLE quota_usage(kst_day,service,attempts);
+                    CREATE TABLE smoke_diagnostics(run,service,stage,admitted_attempts,wire_attempts,elapsed_ms,wire_ms);
+                    INSERT INTO smoke_diagnostics VALUES (1,'bids','native_https',1,1,29995,29990);
+                    INSERT INTO smoke_diagnostics VALUES (1,'process','prerequisite',0,0,0,NULL);
+                    INSERT INTO smoke_diagnostics VALUES (1,'awards','some-provider-text',0,0,5,NULL);
                     INSERT INTO quota_usage VALUES('2026-12-18','bids',1);
                     INSERT INTO smoke_results VALUES('bids','getBidPblancListInfoThng02',NULL,NULL,'transport_error');
                     INSERT INTO smoke_results VALUES('process','getCntrctProcssIntgOpenThng',NULL,NULL,'no_observed_bid_for_process');
@@ -62,6 +66,12 @@ class Evidence(unittest.TestCase):
             self.assertEqual(p["total_attempts"],1)
             self.assertEqual(p["services"]["bids"]["cause"],"transport_error")
             self.assertEqual(p["services"]["bids"]["attempts"],1)
+            self.assertEqual(p["services"]["bids"]["wire_attempts"],1)
+            self.assertEqual(p["services"]["bids"]["wire_ms"],29990)
+            self.assertEqual(p["services"]["bids"]["stage"],"native_https")
+            self.assertEqual(p["services"]["awards"]["stage"],"unspecified")
+            self.assertNotIn("some-provider-text",value)
+            self.assertIsNone(p["total_wire_attempts"])
             self.assertEqual(p["services"]["process"]["outcome"],"skipped")
             self.assertEqual(p["services"]["process"]["attempts"],0)
 
