@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from urllib.parse import unquote
 from .db import connect, stats, verify, utc, observe
-from .engine import KST, Session, collect, limits, require_range, smoke, enqueue_process, run_processes
+from .engine import KST, Session, collect, limits, require_range, smoke, enqueue_process, run_processes, fair_snapshot
 from .streams import BUSINESS, dates, process_stream
 from .wire import SourceError, Wire
 
@@ -20,12 +20,18 @@ def main(argv=None):
     p.add_argument("--reconcile",action="store_true")
     p.add_argument("--fail-fast",action="store_true",help="stop this smoke/day diagnostic after first source error")
     p.add_argument("--transport-retries",type=int,default=0,help="day --fail-fast only; 0..8 extra same-page typed transport attempts")
+    p.add_argument("--fair-source",action="store_true",help="day --fail-fast only; pause one service on a typed transport fault")
+    p.add_argument("--fair-max-seconds",type=int,help="cooperative cutoff for admitting the next fair-mode page")
     p.add_argument("--as-of",help="immutable ISO-8601 slot time with timezone, Asia/Seoul operating day")
     p.add_argument("--budget",type=int,default=20,help="per distinct page-range job; 1..20")
     p.add_argument("--run-budget",type=int,help="whole dispatch allowance, separately constrained by KST service limits")
     p.add_argument("--business",choices=list(BUSINESS))
-    a=p.parse_args(argv); session=None; c=None; ret=1; report={}; start=utc()
+    a=p.parse_args(argv); session=None; c=None; before=None; ret=1; report={}; start=utc()
     try:
+        if a.fair_source and (a.mode!="day" or not a.fail_fast or a.start or a.end):
+            raise ValueError("invalid_fair_source_policy")
+        if a.fair_max_seconds is not None and (not a.fair_source or not 1<=a.fair_max_seconds<=1100):
+            raise ValueError("invalid_fair_time_budget")
         if not 0<=a.transport_retries<=8 or (a.transport_retries and (a.mode!="day" or not a.fail_fast)):
             raise ValueError("invalid_transport_retry_policy")
         if a.fail_fast and a.mode not in ("day","smoke"): raise ValueError("invalid_fail_fast_mode")
@@ -52,7 +58,10 @@ def main(argv=None):
             cap=a.run_budget if a.run_budget is not None else a.budget
             if cap>20 and not os.getenv("G2B_DAILY_LIMITS_JSON"):
                 raise ValueError("explicit_daily_limits_required")
-            session=Session(c,Wire(unquote(key)),a.mode,a.budget,cap,limits(os.getenv("G2B_DAILY_LIMITS_JSON")),fail_fast=a.fail_fast,transport_retries=a.transport_retries)
+            if a.fair_source:
+                before=fair_snapshot(c,a.date)
+            session=Session(c,Wire(unquote(key)),a.mode,a.budget,cap,limits(os.getenv("G2B_DAILY_LIMITS_JSON")),
+                            fail_fast=a.fail_fast,transport_retries=a.transport_retries,fair_source=a.fair_source,fair_max_seconds=a.fair_max_seconds)
             if a.mode=="smoke":
                 ret,report=smoke(session,a.date)
             elif a.mode=="process":
@@ -79,9 +88,15 @@ def main(argv=None):
         if session:
             session.finish({0:"complete",75:"checkpoint"}.get(ret,"failed"),report.get("outcome"))
             report["attempted_calls"]=session.calls
-            if a.transport_retries:
+            if a.transport_retries or a.fair_source:
                 report["transport_retries"]=session.transport_retries
                 report["transport_retry_reasons"]=session.transport_retry_reasons
+            if a.fair_source:
+                report.update(fair_snapshot(c,a.date))
+                report["received_pages_before"]=before["received_pages"]
+                report["process_pages_before"]=before["process_pages"]
+                report["service_attempts"]=session.service_attempts
+                report["service_circuits"]=session.service_circuits
         if c: c.close()
     print(json.dumps({"mode":a.mode,"started_utc":start,"ended_utc":utc(),**report},ensure_ascii=False,sort_keys=True))
     return ret
