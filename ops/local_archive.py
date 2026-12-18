@@ -272,7 +272,9 @@ def main():
                 check_db(sterile,project,upstream,guard,lock)
                 guard.check(force=True)
                 # Same-volume creation without replacing any destination.
-                os.link(candidate,final)
+                os.link(candidate,final,follow_symlinks=False)
+                candidate.unlink()
+                guard.check(force=True)
                 print(json.dumps({"archive":"verified_new","raw_and_db_bytes":total,"archive_bytes":final.stat().st_size,
                      "member_count":len(manifest["files"]),"wsl_nice":priority,"originals_deleted":False,
                      "restored_db_and_raw_verified":True},sort_keys=True),flush=True)
