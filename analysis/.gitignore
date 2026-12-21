@@ -1,0 +1,13 @@
+# Keep rendering, notebook sessions, reports and real data on MCSVR.
+__marimo__/
+.marimo/
+.ipynb_checkpoints/
+__pycache__/
+.venv/
+*.html
+*.sqlite*
+*.db
+*.jsonl
+*.parquet
+profiles/
+artifacts/
